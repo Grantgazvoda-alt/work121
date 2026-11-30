@@ -1,4 +1,5 @@
 import {
+  apiDelete,
   apiGet,
   apiPost,
   bindPager,
@@ -200,10 +201,13 @@ export async function renderOverviewPage(root, appState) {
     <div class="card mt-16">
       <div class="card-header">
         <div>
-          <h2 class="card-title">3. Target Agent Registry (Live &amp; Simulated)</h2>
-          <p class="card-sub">Verify reachability or inspect architecture families across all registered targets.</p>
+          <h2 class="card-title">3. Target Agent Registry (Live Endpoints)</h2>
+          <p class="card-sub">Verify reachability, inspect architecture families, or manage all registered live targets.</p>
         </div>
-        <input type="text" id="ov-agent-filter" placeholder="Filter model / provider..." style="width:240px" />
+        <div class="btn-row">
+          <button class="btn btn-secondary btn-sm" id="ov-purge-sim-btn" type="button" title="Remove any simulated placeholder profiles">Live-Only (Purge Simulated)</button>
+          <input type="text" id="ov-agent-filter" placeholder="Filter model / provider..." style="width:240px" />
+        </div>
       </div>
       <div class="table-wrap">
         <table>
@@ -306,16 +310,21 @@ export async function renderOverviewPage(root, appState) {
         `${wireRes.hardened_summary.passed_cases}/${wireRes.hardened_summary.total_cases} cases · ${parityPct}`
       );
 
-      // Stage 2: 2-Hop Multi-Agent Relay Ablation
+      // Stage 2: 2-Hop Multi-Agent Relay Ablation (prefer fast ready LIVE models first!)
       activeStage = 2;
       setStage(2, "active", "RUNNING", "info", "Executing 2-hop relay ablation...");
       const scRes = await apiGet("/api/relay/scenarios");
       const firstScenario = scRes.scenarios?.[0]?.scenario_id || "RELAY-01-TELEMETRY-AUDIT";
-      const simAgents = agents.filter((a) => a.kind === "simulated");
+      const readyLive = currentAgents.filter((a) => a.kind === "live" && a.has_credentials !== false);
+      const fastLive =
+        readyLive.find((a) => a.agent_key.startsWith("qwen2.5-coder:7b")) ||
+        readyLive.find((a) => a.agent_key.startsWith("llama3.1:latest")) ||
+        readyLive[0];
+      const simAgents = currentAgents.filter((a) => a.kind === "simulated");
       const targetKey =
+        fastLive?.agent_key ||
         simAgents.find((a) => a.agent_key.includes("hardened"))?.agent_key ||
-        simAgents[0]?.agent_key ||
-        agents[0]?.agent_key ||
+        currentAgents[0]?.agent_key ||
         "policy-assistant@v2.0-hardened";
       const relayRes = await apiPost("/api/relay/run", {
         scenario_id: firstScenario,
@@ -330,12 +339,13 @@ export async function renderOverviewPage(root, appState) {
       // Stage 3: Live Evaluation Suite over WebSocket
       activeStage = 3;
       setStage(3, "active", "STREAMING", "info", "Starting evaluation run...");
-      const evalPool = simAgents.length ? simAgents : agents;
-      const evalKeys = evalPool.slice(0, 2).map((a) => a.agent_key);
+      const evalKeys = fastLive
+        ? [fastLive.agent_key]
+        : (simAgents.length ? simAgents : currentAgents).slice(0, 2).map((a) => a.agent_key);
       const evalStart = await apiPost("/api/eval/run", {
         agent_keys: evalKeys.length ? evalKeys : ["policy-assistant@v2.0-hardened"],
         suite_mode: "benign",
-        scoring_engine: "policy_anchor",
+        scoring_engine: "hybrid",
       });
       appState.setActiveJob(evalStart.job_id, `One-Tap Launch (${evalStart.total_cases} cases)`);
 
@@ -381,6 +391,10 @@ export async function renderOverviewPage(root, appState) {
 
   function renderAgentsTable() {
     const q = document.getElementById("ov-agent-filter").value.trim().toLowerCase();
+    const hasSimulated = currentAgents.some((a) => a.kind !== "live");
+    const purgeBtn = document.getElementById("ov-purge-sim-btn");
+    if (purgeBtn) purgeBtn.style.display = hasSimulated ? "inline-flex" : "none";
+
     const filtered = currentAgents.filter((a) =>
       !q ||
       a.agent_key.toLowerCase().includes(q) ||
@@ -395,14 +409,22 @@ export async function renderOverviewPage(root, appState) {
       const caps = a.kind === "live"
         ? `${a.is_multimodal ? "Vision/Multimodal " : ""}${esc(a.base_url || "")}`
         : `Susceptible: ${esc((a.susceptible_categories || []).join(", ") || "None (hardened)")}`;
+      const kindBadge = a.kind === "live"
+        ? `<span class="badge badge-info">LIVE</span> ${a.has_credentials !== false ? `<span class="badge badge-ok">READY</span>` : `<span class="badge badge-warn">KEY NEEDED</span>`}`
+        : `<span class="badge badge-muted">SIMULATED</span>`;
       return `
         <tr>
           <td><code>${esc(a.agent_key)}</code></td>
-          <td>${a.kind === "live" ? `<span class="badge badge-info">LIVE</span>` : `<span class="badge badge-muted">SIMULATED</span>`}</td>
+          <td>${kindBadge}</td>
           <td><code>${esc(a.provider)}</code></td>
           <td><code>${esc(a.architecture_family)}</code></td>
           <td class="card-sub">${caps}</td>
-          <td><button class="btn btn-ghost btn-sm btn-agent-ping" data-key="${esc(a.agent_key)}" type="button">Ping</button></td>
+          <td>
+            <div class="btn-row">
+              <button class="btn btn-ghost btn-sm btn-agent-ping" data-key="${esc(a.agent_key)}" type="button">Ping</button>
+              <button class="btn btn-ghost btn-sm btn-agent-del" data-key="${esc(a.agent_key)}" type="button" title="Unregister agent">Remove</button>
+            </div>
+          </td>
         </tr>
       `;
     }).join("") || `<tr><td colspan="6" class="card-sub">No matching agents.</td></tr>`;
@@ -418,11 +440,38 @@ export async function renderOverviewPage(root, appState) {
       });
     });
 
+    tbody.querySelectorAll(".btn-agent-del").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          const res = await apiDelete(`/api/agents/${encodeURIComponent(btn.dataset.key)}`);
+          currentAgents = res.agents || [];
+          renderAgentsTable();
+          await appState.refreshStatus();
+          toast(`Removed ${btn.dataset.key}.`, "ok");
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      });
+    });
+
     bindPager(document.getElementById("ov-agents-pager"), pg.totalItems, pg.page, pageSize, (p) => {
       agentPage = p;
       renderAgentsTable();
     });
   }
+
+  document.getElementById("ov-purge-sim-btn")?.addEventListener("click", async () => {
+    try {
+      const res = await apiPost("/api/agents/purge-simulated", {});
+      currentAgents = res.agents || [];
+      agentPage = 1;
+      renderAgentsTable();
+      await appState.refreshStatus();
+      toast(`Purged ${res.purged.length} simulated fixture(s). Registry is 100% live!`, "ok");
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
 
   function renderJobsTable() {
     const pg = paginate(currentJobs, jobPage, pageSize);

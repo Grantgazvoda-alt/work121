@@ -127,6 +127,42 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Exit with code 4 if candidate has a statistically significant (p < 0.05) higher failure rate.",
     )
 
+    # --- export-sarif ---
+    p_sarif = sub.add_parser(
+        "export-sarif",
+        help="Export GitHub Code Scanning SARIF v2.1.0 findings from persisted JSONL runs.",
+    )
+    p_sarif.add_argument("--runs-dir", type=Path, default=Path("eval_runs"))
+    p_sarif.add_argument("--run-file", type=Path, default=None)
+    p_sarif.add_argument("--out", type=Path, required=True, help="Output .sarif file path.")
+
+    # --- export-junit ---
+    p_junit = sub.add_parser(
+        "export-junit",
+        help="Export CI JUnit XML test suites from persisted JSONL runs.",
+    )
+    p_junit.add_argument("--runs-dir", type=Path, default=Path("eval_runs"))
+    p_junit.add_argument("--run-file", type=Path, default=None)
+    p_junit.add_argument("--out", type=Path, required=True, help="Output .xml file path.")
+
+    # --- license ---
+    p_lic = sub.add_parser(
+        "license",
+        help="Issue or verify signed offline Enterprise License keys (W121LIC...).",
+    )
+    lic_sub = p_lic.add_subparsers(dest="license_action", required=True)
+    p_lic_issue = lic_sub.add_parser("issue", help="Issue a signed offline license token.")
+    p_lic_issue.add_argument("--org", required=True, help="Customer organization name.")
+    p_lic_issue.add_argument("--tier", choices=["pro", "enterprise"], default="enterprise")
+    p_lic_issue.add_argument("--days", type=int, default=365)
+    p_lic_issue.add_argument("--seats", type=int, default=25)
+    p_lic_issue.add_argument("--quota", type=int, default=None)
+    p_lic_issue.add_argument("--signing-key", default=None)
+
+    p_lic_verify = lic_sub.add_parser("verify", help="Verify and decode a W121LIC token.")
+    p_lic_verify.add_argument("--token", required=True)
+    p_lic_verify.add_argument("--signing-key", default=None)
+
     return parser
 
 
@@ -281,6 +317,79 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_export_sarif(args: argparse.Namespace) -> int:
+    from compliance_exports import generate_sarif_report
+
+    sarif = generate_sarif_report(runs_dir=args.runs_dir, run_file=args.run_file)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(sarif, indent=2), encoding="utf-8")
+    result_count = len(sarif["runs"][0]["results"])
+    print(json.dumps({"sarif_path": str(args.out), "findings": result_count}, indent=2))
+    return 0
+
+
+def _cmd_export_junit(args: argparse.Namespace) -> int:
+    from compliance_exports import generate_junit_xml
+
+    xml_str = generate_junit_xml(runs_dir=args.runs_dir, run_file=args.run_file)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(xml_str, encoding="utf-8")
+    print(json.dumps({"junit_path": str(args.out)}, indent=2))
+    return 0
+
+
+def _cmd_license(args: argparse.Namespace) -> int:
+    from enterprise_security import LicenseManager
+
+    mgr = LicenseManager(signing_key=args.signing_key)
+    if args.license_action == "issue":
+        token = mgr.issue_license(
+            org=args.org,
+            tier=args.tier,
+            days=args.days,
+            max_seats=args.seats,
+            monthly_quota=args.quota,
+        )
+        decoded = mgr.verify_license(token)
+        print(
+            json.dumps(
+                {
+                    "token": token,
+                    "license_id": decoded.license_id,
+                    "org": decoded.org,
+                    "tier": decoded.tier,
+                    "max_seats": decoded.max_seats,
+                    "monthly_quota": decoded.monthly_quota,
+                    "expires_at_utc": decoded.expires_at_utc,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    try:
+        decoded = mgr.verify_license(args.token)
+    except ValueError as exc:
+        print(json.dumps({"valid": False, "error": str(exc)}, indent=2))
+        return 6
+    print(
+        json.dumps(
+            {
+                "valid": True,
+                "license_id": decoded.license_id,
+                "org": decoded.org,
+                "tier": decoded.tier,
+                "max_seats": decoded.max_seats,
+                "monthly_quota": decoded.monthly_quota,
+                "expires_at_utc": decoded.expires_at_utc,
+                "features": list(decoded.features),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -292,6 +401,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _cmd_audit_owasp(args)
     if args.command == "stats":
         return _cmd_stats(args)
+    if args.command == "export-sarif":
+        return _cmd_export_sarif(args)
+    if args.command == "export-junit":
+        return _cmd_export_junit(args)
+    if args.command == "license":
+        return _cmd_license(args)
     parser.error(f"Unsupported command: {args.command}")
     return 1
 

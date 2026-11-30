@@ -54,6 +54,14 @@
         <a href="#/owasp" class="nav-item" data-route="owasp" title="View OWASP LLM01/LLM07/LLM08 posture and test boundary validation live">
           <span class="nav-dot"></span><span>OWASP Audit &amp; Sandbox</span>
         </a>
+
+        <div class="nav-section-label">Enterprise &amp; Runtime</div>
+        <a href="#/proxy-firewall" class="nav-item" data-route="proxy-firewall" title="Live in-line LLM chat and MCP JSON-RPC guardrail proxy backed by Rust wire gate">
+          <span class="nav-dot"></span><span>Runtime Firewall Proxy</span>
+        </a>
+        <a href="#/enterprise" class="nav-item" data-route="enterprise" title="Workspaces, RBAC API keys, offline licenses, Stripe billing, webhooks, SARIF/JUnit, and SHA-256 audit chain">
+          <span class="nav-dot"></span><span>Enterprise Control Plane</span>
+        </a>
       </nav>
 
       <div class="sidebar-footer">
@@ -91,7 +99,8 @@
           </div>
           <button class="btn btn-ghost btn-sm" id="btn-quick-help" type="button" title="Open plain-English workflow guide and glossary">? Quick Guide</button>
           <a class="btn btn-ghost btn-sm" href="/health" target="_blank" rel="noopener">MCP /health</a>
-          <a class="btn btn-ghost btn-sm" href="/api/reports/export/markdown" target="_blank" rel="noopener">Export Report .md</a>
+          <a class="btn btn-ghost btn-sm" href="/api/reports/export/sarif" target="_blank" rel="noopener">Export SARIF</a>
+          <a class="btn btn-ghost btn-sm" href="/api/reports/export/markdown" target="_blank" rel="noopener">Export .md</a>
         </div>
       </header>
 

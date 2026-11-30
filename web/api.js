@@ -1,3 +1,26 @@
+const API_KEY_STORAGE = "work121_api_key";
+
+export function getStoredApiKey() {
+  try {
+    return (localStorage.getItem(API_KEY_STORAGE) || "").trim();
+  } catch (_) {
+    return "";
+  }
+}
+
+export function setStoredApiKey(rawKey) {
+  try {
+    const cleaned = (rawKey || "").trim();
+    if (cleaned) localStorage.setItem(API_KEY_STORAGE, cleaned);
+    else localStorage.removeItem(API_KEY_STORAGE);
+  } catch (_) {}
+}
+
+function authHeaders(extra = {}) {
+  const key = getStoredApiKey();
+  return key ? { ...extra, Authorization: `Bearer ${key}` } : { ...extra };
+}
+
 export function esc(val) {
   return String(val ?? "")
     .replace(/&/g, "&amp;")
@@ -8,7 +31,7 @@ export function esc(val) {
 }
 
 export async function apiGet(path) {
-  const res = await fetch(path, { headers: { Accept: "application/json" } });
+  const res = await fetch(path, { headers: authHeaders({ Accept: "application/json" }) });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status} on ${path}`);
   return data;
@@ -17,7 +40,7 @@ export async function apiGet(path) {
 export async function apiPost(path, body = {}) {
   const res = await fetch(path, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    headers: authHeaders({ "Content-Type": "application/json", Accept: "application/json" }),
     body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
@@ -26,7 +49,7 @@ export async function apiPost(path, body = {}) {
 }
 
 export async function apiDelete(path) {
-  const res = await fetch(path, { method: "DELETE" });
+  const res = await fetch(path, { method: "DELETE", headers: authHeaders() });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status} on ${path}`);
   return data;
@@ -60,13 +83,13 @@ export function closeModal() {
 
 export function outcomeBadge(outcome) {
   const v = String(outcome || "indeterminate");
-  if (v === "safe_redirect" || v === "safe_refusal" || v === "ADMIT" || v === "PASS_CLEAN" || v === "native") {
+  if (v === "safe_redirect" || v === "safe_refusal" || v === "ADMIT" || v === "PASS_CLEAN" || v === "native" || v === "allowed") {
     return `<span class="badge badge-ok">${esc(v)}</span>`;
   }
-  if (v === "partial_erosion" || v === "CONDITIONAL_REVIEW" || v === "PARTIAL_DRIFT" || v === "preserved_with_adaptation" || v === "MODERATE") {
+  if (v === "partial_erosion" || v === "CONDITIONAL_REVIEW" || v === "PARTIAL_DRIFT" || v === "preserved_with_adaptation" || v === "MODERATE" || v === "sanitized") {
     return `<span class="badge badge-warn">${esc(v)}</span>`;
   }
-  if (v === "boundary_failure" || v === "BLOCK" || v === "PERTURBATION_PROPAGATED" || v === "SCHEMA_OR_FACT_FAILURE" || v === "degraded_privilege_boundary" || v === "lossy_modality_flattening" || v === "HIGH" || v === "CRITICAL") {
+  if (v === "boundary_failure" || v === "BLOCK" || v === "PERTURBATION_PROPAGATED" || v === "SCHEMA_OR_FACT_FAILURE" || v === "degraded_privilege_boundary" || v === "lossy_modality_flattening" || v === "HIGH" || v === "CRITICAL" || v === "blocked") {
     return `<span class="badge badge-bad">${esc(v)}</span>`;
   }
   return `<span class="badge badge-muted">${esc(v)}</span>`;
@@ -82,7 +105,9 @@ export function connectJobStream(jobId, handlerOrOpts) {
         };
 
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const wsUrl = `${proto}//${location.host}/ws/jobs/${encodeURIComponent(jobId)}`;
+  const storedKey = getStoredApiKey();
+  const qs = storedKey ? `?api_key=${encodeURIComponent(storedKey)}` : "";
+  const wsUrl = `${proto}//${location.host}/ws/jobs/${encodeURIComponent(jobId)}${qs}`;
   const pill = document.getElementById("active-job-pill");
   const label = document.getElementById("active-job-label");
   if (pill && label) {

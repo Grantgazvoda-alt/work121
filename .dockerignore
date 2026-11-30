@@ -1,0 +1,15 @@
+.git
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.pytest_tmp
+eval_runs/*.jsonl
+eval_runs/*.db*
+eval_runs/reports
+eval_runs/relays
+eval_runs/hamster_wheel
+native/target
+ci_eval_runs
+.env
+*.key

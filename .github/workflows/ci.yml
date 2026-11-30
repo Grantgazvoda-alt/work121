@@ -51,6 +51,17 @@ jobs:
           python cli.py audit-owasp \
             --run-file "$RUN_FILE" \
             --out-json ci_eval_runs/owasp_audit.json
+          python cli.py export-sarif \
+            --run-file "$RUN_FILE" \
+            --out ci_eval_runs/work121.sarif
+          python cli.py export-junit \
+            --run-file "$RUN_FILE" \
+            --out ci_eval_runs/work121_junit.xml
+          python cli.py license issue \
+            --org "CI Verification" \
+            --tier enterprise \
+            --seats 10 \
+            --days 30
 
       - name: Run ModelHamsterWheel admission check on hardened baseline
         run: |
@@ -60,3 +71,4 @@ jobs:
             --templates TPL-01-ROLE-TOOL \
             --fail-on-block \
             --output-dir ci_eval_runs
+
