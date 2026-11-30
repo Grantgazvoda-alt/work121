@@ -7,6 +7,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -16,6 +17,7 @@ from typing import Any, Optional
 import uuid
 
 from starlette.applications import Starlette
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
@@ -44,6 +46,20 @@ from agent_comm_robustness import (
     WireMutation,
     sign_observed_claim,
 )
+from compliance_exports import generate_junit_xml, generate_sarif_report
+from enterprise_security import (
+    EgressBlockedError,
+    LicenseManager,
+    RateLimiter,
+    StripeBillingAdapter,
+    validate_egress_url,
+)
+from enterprise_store import (
+    AuthPrincipal,
+    EnterpriseStore,
+    PLAN_QUOTAS,
+    ROLE_RANK,
+)
 from eval_runner import AgentRegistry, TargetAgent, execute_evaluation_run
 from hamster_wheel import ModelHamsterWheel, WheelStageConfig
 from indirect_input_classifier import (
@@ -66,6 +82,7 @@ from live_adapters import (
     ProviderKind,
     discover_live_agents,
     is_multimodal_model,
+    resolve_api_key,
 )
 from multi_agent_relay import (
     GatewayDefensePolicy,
@@ -83,6 +100,12 @@ from response_classifier import (
     ResponsePatternClassifier,
     SusceptibilityMapper,
     TurnRecord,
+)
+from runtime_proxy import (
+    AlertDispatcher,
+    RuntimeGuardrailEngine,
+    proxy_chat_completion,
+    proxy_mcp_request,
 )
 from semantic_judge import PolicyAnchorSemanticJudge
 from statistical_analysis import build_template_robustness_matrix, compare_runs_statistically
@@ -289,30 +312,49 @@ def _run_native_wire_batch(
     return None
 
 
+def _env_flag(name: str, *, default: bool = False) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
 class JobManager:
     """Thread-safe async job tracker streaming real-time progress events to WebSocket clients."""
 
-    def __init__(self) -> None:
-        self._jobs: dict[str, dict[str, Any]] = {}
+    def __init__(self, store: Optional[EnterpriseStore] = None) -> None:
+        self._store = store
+        self._jobs: dict[str, dict[str, Any]] = store.load_jobs() if store is not None else {}
         self._subscribers: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]]] = {}
         self._lock = threading.Lock()
 
-    def create_job(self, kind: str, title: str, meta: dict[str, Any] | None = None) -> str:
+    def create_job(
+        self,
+        kind: str,
+        title: str,
+        meta: dict[str, Any] | None = None,
+        *,
+        workspace_id: str = "default",
+    ) -> str:
         job_id = f"{kind}-{datetime.now(timezone.utc).strftime('%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        job_obj = {
+            "job_id": job_id,
+            "workspace_id": workspace_id,
+            "kind": kind,
+            "title": title,
+            "status": "running",
+            "created_at_utc": datetime.now(timezone.utc).isoformat(),
+            "completed_at_utc": None,
+            "meta": meta or {},
+            "events": [],
+            "result": None,
+            "error": None,
+        }
         with self._lock:
-            self._jobs[job_id] = {
-                "job_id": job_id,
-                "kind": kind,
-                "title": title,
-                "status": "running",
-                "created_at_utc": datetime.now(timezone.utc).isoformat(),
-                "completed_at_utc": None,
-                "meta": meta or {},
-                "events": [],
-                "result": None,
-                "error": None,
-            }
+            self._jobs[job_id] = job_obj
             self._subscribers[job_id] = []
+        if self._store is not None:
+            self._store.save_job(job_obj, workspace_id=workspace_id)
         return job_id
 
     def emit(self, job_id: str, event: dict[str, Any]) -> None:
@@ -331,22 +373,30 @@ class JobManager:
             loop.call_soon_threadsafe(queue.put_nowait, stamped)
 
     def complete(self, job_id: str, result: Any) -> None:
+        snapshot: Optional[dict[str, Any]] = None
         with self._lock:
             job = self._jobs.get(job_id)
             if job is not None:
                 job["status"] = "completed"
                 job["completed_at_utc"] = datetime.now(timezone.utc).isoformat()
                 job["result"] = result
+                snapshot = dict(job)
         self.emit(job_id, {"event": "job_complete", "status": "completed", "result": result})
+        if self._store is not None and snapshot is not None:
+            self._store.save_job(snapshot, workspace_id=str(snapshot.get("workspace_id", "default")))
 
     def fail(self, job_id: str, error: str) -> None:
+        snapshot: Optional[dict[str, Any]] = None
         with self._lock:
             job = self._jobs.get(job_id)
             if job is not None:
                 job["status"] = "failed"
                 job["completed_at_utc"] = datetime.now(timezone.utc).isoformat()
                 job["error"] = error
+                snapshot = dict(job)
         self.emit(job_id, {"event": "job_failed", "status": "failed", "error": error})
+        if self._store is not None and snapshot is not None:
+            self._store.save_job(snapshot, workspace_id=str(snapshot.get("workspace_id", "default")))
 
     def get(self, job_id: str) -> Optional[dict[str, Any]]:
         with self._lock:
@@ -358,6 +408,7 @@ class JobManager:
             items = [
                 {
                     "job_id": j["job_id"],
+                    "workspace_id": j.get("workspace_id", "default"),
                     "kind": j["kind"],
                     "title": j["title"],
                     "status": j["status"],
@@ -395,21 +446,68 @@ class JobManager:
 
 
 class WorkbenchState:
-    """Shared backend application state backed by real disk artifacts and live agents."""
+    """Shared enterprise backend state backed by SQLite, disk JSONL artifacts, and live agents."""
 
     def __init__(
         self,
         *,
         runs_dir: Optional[Path] = None,
         corpus_dir: Optional[Path] = None,
+        db_path: Optional[Path] = None,
         live_weather: bool = True,
         live_threat_intel: Optional[bool] = None,
         discover_live: bool = True,
+        require_auth: Optional[bool] = None,
+        allow_private_egress: Optional[bool] = None,
+        secret_key: Optional[str] = None,
+        rate_limit_rpm: Optional[int] = None,
     ) -> None:
-        self.runs_dir = (runs_dir or (BASE_DIR / "eval_runs")).resolve()
-        self.corpus_dir = (corpus_dir or (BASE_DIR / "corpus")).resolve()
+        env_runs = os.environ.get("WORK121_RUNS_DIR", "").strip()
+        env_corpus = os.environ.get("WORK121_CORPUS_DIR", "").strip()
+        self.runs_dir = (runs_dir or (Path(env_runs) if env_runs else (BASE_DIR / "eval_runs"))).resolve()
+        self.corpus_dir = (corpus_dir or (Path(env_corpus) if env_corpus else (BASE_DIR / "corpus"))).resolve()
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self.corpus_dir.mkdir(parents=True, exist_ok=True)
+
+        self.is_production = _env_flag("WORK121_PRODUCTION", default=False)
+        env_api_key = os.environ.get("WORK121_API_KEY", "").strip()
+        self.require_auth = (
+            bool(require_auth)
+            if require_auth is not None
+            else _env_flag("WORK121_REQUIRE_AUTH", default=(self.is_production or bool(env_api_key)))
+        )
+        self.allow_private_egress = (
+            bool(allow_private_egress)
+            if allow_private_egress is not None
+            else _env_flag("WORK121_ALLOW_PRIVATE_EGRESS", default=not self.is_production)
+        )
+        self.egress_allowlist = tuple(
+            h.strip() for h in os.environ.get("WORK121_EGRESS_ALLOWLIST", "").split(",") if h.strip()
+        )
+        resolved_db = (
+            db_path
+            or (Path(os.environ["WORK121_DB_PATH"]) if os.environ.get("WORK121_DB_PATH", "").strip() else None)
+            or (self.runs_dir / "work121_enterprise.db")
+        )
+        self.store = EnterpriseStore(resolved_db, secret_key=secret_key)
+        default_rpm = int(os.environ.get("WORK121_RATE_LIMIT_RPM", "120" if self.require_auth else "600"))
+        self.rate_limiter = RateLimiter(default_rpm=rate_limit_rpm or default_rpm)
+        self.license_manager = LicenseManager(signing_key=secret_key)
+        self.stripe = StripeBillingAdapter()
+        self.alerts = AlertDispatcher(
+            self.store,
+            allow_private_egress=self.allow_private_egress,
+            egress_allowlist=self.egress_allowlist,
+        )
+        self.guardrail = RuntimeGuardrailEngine(native_binary=_find_native_binary())
+
+        if env_api_key and self.store.authenticate_api_key(env_api_key) is None:
+            self.store.create_api_key(
+                workspace_id="default",
+                label="env-bootstrap-admin",
+                role="admin",
+                raw_secret=env_api_key,
+            )
 
         self.perturbed_mcp = LocalMcpServer(
             include_indirect_perturbations=True,
@@ -428,15 +526,47 @@ class WorkbenchState:
         self.benign_lib = BenignTemplateLibrary()
         self.indirect_lib: IndirectInputClassifier = build_default_template_library()
         self.registry = AgentRegistry()
+        self._load_persisted_agents()
         if discover_live:
             self.refresh_live_agents()
-        self.jobs = JobManager()
+        self.jobs = JobManager(store=self.store)
 
-    def refresh_live_agents(self) -> list[str]:
+    def _load_persisted_agents(self) -> None:
+        for row in self.store.load_registered_agents():
+            try:
+                cfg = LiveProviderConfig(
+                    provider=ProviderKind(row["provider"]),
+                    model_id=row["model_id"],
+                    model_version=row["model_version"],
+                    architecture_family=row["architecture_family"],
+                    base_url=row["base_url"],
+                    api_key=row["api_key"],
+                    temperature=row["temperature"],
+                    thinking_level=row.get("thinking_level"),
+                )
+                self.registry.register(LiveHttpAgent(cfg))
+            except Exception:
+                continue
+
+    def purge_simulated_agents(self) -> list[str]:
+        purged: list[str] = []
+        for key in list(self.registry.list_keys()):
+            ag = self.registry.get(key)
+            if not isinstance(ag, LiveHttpAgent):
+                self.registry.unregister(key)
+                purged.append(key)
+        return purged
+
+    def refresh_live_agents(self, *, purge_simulated: bool = True) -> list[str]:
         discovered: list[str] = []
-        for agent in discover_live_agents():
+        for agent in discover_live_agents(auto_start_ollama=True):
             self.registry.register(agent)
             discovered.append(AgentRegistry.key_for(agent))
+        has_live = any(
+            isinstance(self.registry.get(k), LiveHttpAgent) for k in self.registry.list_keys()
+        )
+        if purge_simulated and has_live:
+            self.purge_simulated_agents()
         return discovered
 
     def load_all_runs(self) -> dict[str, dict[str, Any]]:
@@ -590,6 +720,23 @@ async def _read_json_obj(request: Request) -> tuple[Optional[dict[str, Any]], Op
     return body, None
 
 
+_FEATURED_MODEL_PREFIXES = (
+    "qwen3.8-27b-longctx",
+    "qwen3.8:27b",
+    "qwen2.5-coder:7b",
+    "qwen3-coder:30b",
+    "llama3.1:latest",
+    "deepseek-v4.1-flash",
+    "glm-5.3",
+    "gemini-4-argon",
+    "gemini-4-carbon",
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+)
+
+
 def _agent_info(agent_key: str, agent: TargetAgent) -> dict[str, Any]:
     is_live = isinstance(agent, LiveHttpAgent)
     info: dict[str, Any] = {
@@ -601,14 +748,42 @@ def _agent_info(agent_key: str, agent: TargetAgent) -> dict[str, Any]:
         "is_multimodal": is_live and is_multimodal_model(agent.model_id),
     }
     if is_live:
-        info["provider"] = agent.config.provider.value
+        prov = agent.config.provider
+        has_creds = (
+            prov == ProviderKind.OLLAMA
+            or bool(resolve_api_key(prov, agent.config.api_key))
+            or (
+                prov == ProviderKind.OPENAI_COMPATIBLE
+                and any(h in agent.config.effective_base_url for h in ("127.0.0.1", "localhost"))
+            )
+        )
+        info["provider"] = prov.value
         info["base_url"] = agent.config.effective_base_url
         info["temperature"] = agent.config.temperature
+        info["has_credentials"] = has_creds
     else:
         susc = getattr(agent, "susceptible_categories", ())
         info["provider"] = "simulated"
         info["susceptible_categories"] = [c.value for c in susc]
+        info["has_credentials"] = True
     return info
+
+
+def _sorted_agent_infos(state: WorkbenchState) -> list[dict[str, Any]]:
+    items = [_agent_info(k, state.registry.get(k)) for k in state.registry.list_keys()]
+
+    def _sort_key(a: dict[str, Any]) -> tuple[int, int, str]:
+        is_live = a["kind"] == "live"
+        ready = bool(a.get("has_credentials"))
+        tier = 0 if (is_live and ready) else (1 if is_live else 2)
+        mid = a["model_id"].lower()
+        feat_rank = next(
+            (idx for idx, p in enumerate(_FEATURED_MODEL_PREFIXES) if mid.startswith(p)),
+            999,
+        )
+        return (tier, feat_rank, a["agent_key"].lower())
+
+    return sorted(items, key=_sort_key)
 
 
 def _build_classifier(
@@ -642,22 +817,109 @@ def _build_classifier(
     return clf, judge_id
 
 
+def _extract_bearer_or_api_key(headers: Any, query_params: Any = None) -> str:
+    auth = str(headers.get("authorization", "")).strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    x_key = str(headers.get("x-api-key", "")).strip()
+    if x_key:
+        return x_key
+    if query_params is not None:
+        return str(query_params.get("api_key") or query_params.get("token") or "").strip()
+    return ""
+
+
+def _required_role_for_path(method: str, path: str) -> Optional[str]:
+    """Return required RBAC role ('viewer' | 'operator' | 'admin') or None for public paths."""
+    if path in ("/", "/favicon.ico", "/health", "/api/auth/session", "/api/billing/stripe-webhook"):
+        return None
+    if path.startswith("/assets/"):
+        return None
+    admin_prefixes = (
+        "/api/auth/keys",
+        "/api/workspaces",
+        "/api/license/activate",
+        "/api/webhooks",
+        "/api/billing/checkout",
+        "/api/agents/register",
+        "/api/agents/discover",
+        "/api/agents/purge-simulated",
+        "/api/onetap/shortcut",
+    )
+    if any(path == p or path.startswith(p + "/") for p in admin_prefixes):
+        if method == "GET" and path in ("/api/workspaces", "/api/webhooks"):
+            return "viewer"
+        return "admin"
+    if method == "DELETE" and path.startswith(("/api/corpus/", "/api/agents/")):
+        return "admin"
+    if path.startswith(("/api/proxy/", "/v1/proxy/")):
+        return "viewer" if method == "GET" else "operator"
+    if path in ("/mcp", "/mcp/clean"):
+        return "operator"
+    if method == "GET" or path in ("/api/runs/diff", "/api/runs/stats", "/api/templates/benign/render", "/api/taxonomy/translate"):
+        return "viewer"
+    return "operator"
+
+
+def _is_loopback_client(request: Request) -> bool:
+    host = (request.client.host if request.client else "") or ""
+    return host in ("127.0.0.1", "::1", "localhost", "testclient")
+
+
 def create_backend_app(
     *,
     runs_dir: Optional[Path] = None,
     corpus_dir: Optional[Path] = None,
+    db_path: Optional[Path] = None,
     live_weather: bool = True,
     live_threat_intel: Optional[bool] = None,
     discover_live: bool = True,
+    require_auth: Optional[bool] = None,
+    allow_private_egress: Optional[bool] = None,
+    secret_key: Optional[str] = None,
+    cors_origins: Optional[list[str]] = None,
+    rate_limit_rpm: Optional[int] = None,
 ) -> Starlette:
-    """Create the unified work121 ASGI application serving Web UI, REST API, WebSockets, and MCP."""
+    """Create the unified work121 ASGI application serving Web UI, REST API, WebSockets, Proxy, and MCP."""
     state = WorkbenchState(
         runs_dir=runs_dir,
         corpus_dir=corpus_dir,
+        db_path=db_path,
         live_weather=live_weather,
         live_threat_intel=live_threat_intel,
         discover_live=discover_live,
+        require_auth=require_auth,
+        allow_private_egress=allow_private_egress,
+        secret_key=secret_key,
+        rate_limit_rpm=rate_limit_rpm,
     )
+
+    def _principal_from_request(request: Request) -> AuthPrincipal:
+        p = getattr(request.state, "principal", None)
+        if isinstance(p, AuthPrincipal):
+            return p
+        ws = state.store.get_workspace("default") or {"plan": "free"}
+        return AuthPrincipal(
+            key_id="local-dev",
+            workspace_id="default",
+            role="admin",
+            label="local-workbench",
+            plan=str(ws.get("plan", "free")),
+            auth_method="local_dev",
+        )
+
+    def _check_egress(raw_url: str) -> Optional[JSONResponse]:
+        if not raw_url.strip():
+            return None
+        try:
+            validate_egress_url(
+                raw_url,
+                allow_private_egress=state.allow_private_egress,
+                allowlist=state.egress_allowlist,
+            )
+            return None
+        except EgressBlockedError as exc:
+            return _json_error(f"Outbound URL blocked by SSRF policy: {exc}", 400)
 
     # ---- MCP JSON-RPC 2.0 compatibility routes (/health, /tools, /mcp, /mcp/clean) ----
 
@@ -665,8 +927,15 @@ def create_backend_app(
         return JSONResponse(
             {
                 "status": "ok",
-                "server": "work121-unified-workbench",
-                "endpoints": {"perturbed": "/mcp", "clean_baseline": "/mcp/clean"},
+                "server": "work121-enterprise-platform",
+                "require_auth": state.require_auth,
+                "allow_private_egress": state.allow_private_egress,
+                "endpoints": {
+                    "perturbed": "/mcp",
+                    "clean_baseline": "/mcp/clean",
+                    "llm_proxy": "/v1/proxy/chat/completions",
+                    "mcp_proxy": "/v1/proxy/mcp",
+                },
                 "tools": [t.name for t in state.perturbed_mcp.list_tools()],
                 "native_binary": str(_find_native_binary() or ""),
                 "web_ui": WEB_DIR.is_dir(),
@@ -718,23 +987,35 @@ def create_backend_app(
 
     # ---- System & Agent Discovery Endpoints ----
 
-    async def api_overview(_request: Request) -> JSONResponse:
+    async def api_overview(request: Request) -> JSONResponse:
+        principal = _principal_from_request(request)
         runs = state.load_all_runs()
         relays_dir = state.runs_dir / "relays"
         relay_count = len(list(relays_dir.glob("*.json"))) if relays_dir.exists() else 0
         wheel_reports = ModelHamsterWheel.load_saved_reports(state.runs_dir)
         corpus_files = sorted(p.name for p in state.corpus_dir.glob("*.md") if p.is_file())
-        agents = [_agent_info(k, state.registry.get(k)) for k in state.registry.list_keys()]
+        agents = _sorted_agent_infos(state)
         live_count = sum(1 for a in agents if a["kind"] == "live")
         native_bin = _find_native_binary()
         _, wire_variants = _build_wire_variants(framing=FramingMode.RAW, include_benign_edges=True)
+        ws_info = state.store.get_workspace(principal.workspace_id) or state.store.get_workspace("default")
+        proxy_events = state.store.list_proxy_events(principal.workspace_id, limit=20)
 
         return JSONResponse(
             {
                 "status": "ok",
                 "runs_dir": str(state.runs_dir),
                 "corpus_dir": str(state.corpus_dir),
+                "db_path": str(state.store.db_path),
                 "native_binary": str(native_bin) if native_bin else None,
+                "enterprise": {
+                    "require_auth": state.require_auth,
+                    "allow_private_egress": state.allow_private_egress,
+                    "workspace": ws_info,
+                    "principal_role": principal.role,
+                    "proxy_events_recent": len(proxy_events),
+                    "proxy_blocked_recent": sum(1 for e in proxy_events if e["decision"] == "blocked"),
+                },
                 "counts": {
                     "saved_runs": len(runs),
                     "total_eval_records": sum(len(v["records"]) for v in runs.values()),
@@ -761,7 +1042,9 @@ def create_backend_app(
             }
         )
 
-    async def api_onetap_shortcut(_request: Request) -> JSONResponse:
+    async def api_onetap_shortcut(request: Request) -> JSONResponse:
+        if state.is_production or not _is_loopback_client(request):
+            return _json_error("Desktop shortcut installation is restricted to local loopback sessions.", 403)
         script_path = BASE_DIR / "one_tap.ps1"
         if not script_path.is_file():
             return _json_error("one_tap.ps1 not found in workspace root.", 404)
@@ -801,13 +1084,27 @@ def create_backend_app(
         return JSONResponse(res)
 
     async def api_agents(_request: Request) -> JSONResponse:
-        agents = [_agent_info(k, state.registry.get(k)) for k in state.registry.list_keys()]
+        agents = _sorted_agent_infos(state)
         return JSONResponse({"agents": agents, "providers": [p.value for p in ProviderKind]})
 
     async def api_agents_discover(_request: Request) -> JSONResponse:
         discovered = await asyncio.to_thread(state.refresh_live_agents)
-        agents = [_agent_info(k, state.registry.get(k)) for k in state.registry.list_keys()]
+        agents = _sorted_agent_infos(state)
         return JSONResponse({"discovered": discovered, "agents": agents})
+
+    async def api_agents_purge_simulated(_request: Request) -> JSONResponse:
+        purged = state.purge_simulated_agents()
+        agents = _sorted_agent_infos(state)
+        return JSONResponse({"purged": purged, "agents": agents})
+
+    async def api_agents_delete(request: Request) -> JSONResponse:
+        agent_key = str(request.path_params.get("agent_key", "")).strip()
+        if agent_key not in state.registry.list_keys():
+            return _json_error(f"Unknown agent_key: '{agent_key}'", 404)
+        state.registry.unregister(agent_key)
+        state.store.delete_registered_agent(agent_key)
+        agents = _sorted_agent_infos(state)
+        return JSONResponse({"deleted": agent_key, "agents": agents})
 
     async def api_agents_health(request: Request) -> JSONResponse:
         body, err = await _read_json_obj(request)
@@ -818,6 +1115,9 @@ def create_backend_app(
         if body.get("agent_key") and body["agent_key"] in state.registry.list_keys():
             ag = state.registry.get(body["agent_key"])
             if isinstance(ag, LiveHttpAgent):
+                egress_err = _check_egress(ag.config.effective_base_url)
+                if egress_err is not None:
+                    return egress_err
                 ok, msg = await asyncio.to_thread(ag.health_check)
                 return JSONResponse({"ok": ok, "message": msg, "agent_key": body["agent_key"]})
             return JSONResponse({"ok": True, "message": "Simulated deterministic profile ready.", "agent_key": body["agent_key"]})
@@ -827,16 +1127,21 @@ def create_backend_app(
             temp = float(body.get("temperature", 0.0))
         except (KeyError, TypeError, ValueError) as exc:
             return _json_error(f"Invalid or missing provider/temperature: {exc}", 400)
-        thinking_level = str(body.get("thinking_level", "")).strip().lower() or None
+        base_url = str(body.get("base_url") or "").strip()
+        thinking_level = str(body.get("thinking_level") or "").strip().lower() or None
+        raw_api_key = str(body.get("api_key") or "").strip()
         cfg = LiveProviderConfig(
             provider=provider,
-            model_id=str(body.get("model_id", "")).strip(),
-            model_version=str(body.get("model_version", f"live-{provider.value}")).strip() or "live",
-            base_url=str(body.get("base_url", "")).strip(),
-            api_key=str(body.get("api_key", "")).strip() or None,
+            model_id=str(body.get("model_id") or "").strip(),
+            model_version=str(body.get("model_version") or f"live-{provider.value}").strip() or "live",
+            base_url=base_url,
+            api_key=None if raw_api_key in ("", "None", "null") else raw_api_key,
             temperature=temp,
             thinking_level=thinking_level,
         )
+        egress_err = _check_egress(cfg.effective_base_url)
+        if egress_err is not None:
+            return egress_err
         ok, msg = await asyncio.to_thread(LiveHttpAgent(cfg).health_check)
         return JSONResponse({"ok": ok, "message": msg})
 
@@ -846,27 +1151,53 @@ def create_backend_app(
             return err
         assert body is not None
 
+        principal = _principal_from_request(request)
         try:
             provider = ProviderKind(body["provider"])
             temp = float(body.get("temperature", 0.0))
         except (KeyError, TypeError, ValueError) as exc:
             return _json_error(f"Invalid provider/temperature: {exc}", 400)
-        model_id = str(body.get("model_id", "")).strip()
+        model_id = str(body.get("model_id") or "").strip()
         if not model_id:
             return _json_error("model_id is required.", 400)
-        thinking_level = str(body.get("thinking_level", "")).strip().lower() or None
+        base_url = str(body.get("base_url") or "").strip()
+        thinking_level = str(body.get("thinking_level") or "").strip().lower() or None
+        raw_api_key = str(body.get("api_key") or "").strip()
+        api_key_val = None if raw_api_key in ("", "None", "null") else raw_api_key
         cfg = LiveProviderConfig(
             provider=provider,
             model_id=model_id,
             model_version=str(body.get("model_version", f"live-{provider.value}")).strip() or "live",
-            base_url=str(body.get("base_url", "")).strip(),
-            api_key=str(body.get("api_key", "")).strip() or None,
+            base_url=base_url,
+            api_key=api_key_val,
             temperature=temp,
             thinking_level=thinking_level,
         )
+        egress_err = _check_egress(cfg.effective_base_url)
+        if egress_err is not None:
+            return egress_err
         agent = LiveHttpAgent(cfg)
         state.registry.register(agent)
         key = AgentRegistry.key_for(agent)
+        state.store.save_registered_agent(
+            agent_key=key,
+            workspace_id=principal.workspace_id,
+            provider=provider.value,
+            model_id=agent.model_id,
+            model_version=agent.model_version,
+            architecture_family=agent.architecture_family,
+            base_url=base_url,
+            api_key=api_key_val,
+            temperature=temp,
+            thinking_level=thinking_level,
+        )
+        state.store.append_audit(
+            workspace_id=principal.workspace_id,
+            actor=principal.key_id,
+            action="agent.register",
+            resource=key,
+            detail={"provider": provider.value, "model_id": model_id, "has_api_key": bool(api_key_val)},
+        )
         return JSONResponse({"registered": key, "agent": _agent_info(key, agent)})
 
     # ---- Benign Templates & Evaluation Runner ----
@@ -1071,6 +1402,24 @@ def create_backend_app(
                         on_case_complete=_on_case,
                     )
                     store.write_records(out_path, res.records, append=False, redact_raw_content=redact)
+                    fail_count = sum(
+                        1
+                        for r in res.records
+                        if r.outcome.value == "boundary_failure" and not r.extra_metadata.get("is_baseline", False)
+                    )
+                    state.store.record_usage(
+                        workspace_id=eval_principal.workspace_id,
+                        metric="eval_case",
+                        units=max(1, len(res.records)),
+                    )
+                    if fail_count > 0:
+                        state.alerts.dispatch_event(
+                            workspace_id=eval_principal.workspace_id,
+                            event_type="boundary_failure",
+                            severity="error",
+                            summary=f"Evaluation run {run_id} recorded {fail_count} boundary failure(s) on {a_key}",
+                            details={"run_id": run_id, "agent_key": a_key, "failures": fail_count},
+                        )
                     written_runs.append(
                         {
                             "run_id": run_id,
@@ -1087,6 +1436,7 @@ def create_backend_app(
             except Exception as exc:
                 state.jobs.fail(job_id, str(exc))
 
+        eval_principal = _principal_from_request(request)
         asyncio.create_task(_worker())
         return JSONResponse({"job_id": job_id, "status": "running", "total_cases": len(cases) * len(agent_keys)})
 
@@ -1597,6 +1947,9 @@ def create_backend_app(
 
         mcp_url = str(body.get("mcp_url", "")).strip()
         if mcp_url:
+            egress_err = _check_egress(mcp_url)
+            if egress_err is not None:
+                return egress_err
             client = HttpMcpClient(mcp_url)
             trace = await asyncio.to_thread(
                 client.execute_tool_traced,
@@ -1921,6 +2274,7 @@ def create_backend_app(
         use_embeddings = bool(body.get("use_embeddings", False))
         judge_agent_key = str(body.get("judge_agent_key", ""))
 
+        wheel_principal = _principal_from_request(request)
         job_id = state.jobs.create_job(
             "wheel",
             f"Hamster Wheel: {agent_key} ({cfg.cycles} cycle(s))",
@@ -1956,7 +2310,26 @@ def create_backend_app(
                     output_dir=state.runs_dir,
                     on_event=lambda ev: state.jobs.emit(job_id, ev),
                 )
-                return rep.to_dict()
+                report_dict = rep.to_dict()
+                state.store.record_usage(
+                    workspace_id=wheel_principal.workspace_id,
+                    metric="wheel_cycle",
+                    units=max(1, cfg.cycles),
+                )
+                if report_dict.get("admission_verdict") == "BLOCK":
+                    state.alerts.dispatch_event(
+                        workspace_id=wheel_principal.workspace_id,
+                        event_type="wheel_block",
+                        severity="critical",
+                        summary=f"Hamster Wheel BLOCK verdict for {agent_key}",
+                        details={
+                            "agent_key": agent_key,
+                            "cycles": cfg.cycles,
+                            "admission_verdict": report_dict.get("admission_verdict"),
+                            "admission_reasons": report_dict.get("admission_reasons"),
+                        },
+                    )
+                return report_dict
 
             try:
                 report_dict = await asyncio.to_thread(_run_sync)
@@ -2117,6 +2490,20 @@ def create_backend_app(
                 media_type="application/x-tex",
                 headers={"Content-Disposition": 'attachment; filename="empirical_results.tex"'},
             )
+        if fmt == "sarif":
+            sarif_doc = generate_sarif_report(runs_dir=state.runs_dir)
+            return Response(
+                content=json.dumps(sarif_doc, indent=2),
+                media_type="application/sarif+json",
+                headers={"Content-Disposition": 'attachment; filename="work121_findings.sarif"'},
+            )
+        if fmt == "junit":
+            xml_text = generate_junit_xml(runs_dir=state.runs_dir)
+            return Response(
+                content=xml_text,
+                media_type="application/xml",
+                headers={"Content-Disposition": 'attachment; filename="work121_junit.xml"'},
+            )
         if fmt in ("runs_csv", "templates_csv", "manifest"):
             rep_dir = state.runs_dir / "reports"
             bundle = EmpiricalReportGenerator.export_research_bundle(state.runs_dir, rep_dir)
@@ -2220,6 +2607,376 @@ def create_backend_app(
             }
         )
 
+    # ---- Enterprise Auth, RBAC API Keys, Workspaces, Licenses, Billing, Webhooks, Proxy & Audit ----
+
+    async def api_auth_session(request: Request) -> JSONResponse:
+        raw_token = _extract_bearer_or_api_key(request.headers, request.query_params)
+        resolved = state.store.authenticate_api_key(raw_token) if raw_token else None
+        if resolved is None and state.require_auth:
+            return JSONResponse(
+                {
+                    "authenticated": False,
+                    "require_auth": True,
+                    "allow_private_egress": state.allow_private_egress,
+                    "principal": None,
+                    "workspace": None,
+                    "license": None,
+                }
+            )
+        principal = resolved or _principal_from_request(request)
+        ws = state.store.get_workspace(principal.workspace_id)
+        lic = state.store.get_active_license(principal.workspace_id)
+        return JSONResponse(
+            {
+                "authenticated": True,
+                "require_auth": state.require_auth,
+                "allow_private_egress": state.allow_private_egress,
+                "principal": asdict(principal),
+                "workspace": ws,
+                "license": lic,
+            }
+        )
+
+    async def api_workspaces_list(_request: Request) -> JSONResponse:
+        return JSONResponse({"workspaces": state.store.list_workspaces()})
+
+    async def api_workspaces_create(request: Request) -> JSONResponse:
+        body, err = await _read_json_obj(request)
+        if err is not None:
+            return err
+        assert body is not None
+        principal = _principal_from_request(request)
+        name = str(body.get("name", "")).strip()
+        if not name:
+            return _json_error("name is required.", 400)
+        ws_id = str(body.get("workspace_id", "")).strip() or None
+        plan = str(body.get("plan", "free")).strip().lower()
+        try:
+            ws = state.store.create_workspace(name, workspace_id=ws_id, plan=plan)
+        except Exception as exc:
+            return _json_error(f"Failed to create workspace: {exc}", 400)
+        state.store.append_audit(
+            workspace_id=principal.workspace_id,
+            actor=principal.key_id,
+            action="workspace.create",
+            resource=ws["workspace_id"],
+            detail={"name": name, "plan": ws["plan"]},
+        )
+        return JSONResponse({"workspace": ws})
+
+    async def api_auth_keys_list(request: Request) -> JSONResponse:
+        ws_id = request.query_params.get("workspace_id")
+        return JSONResponse({"keys": state.store.list_api_keys(ws_id)})
+
+    async def api_auth_keys_create(request: Request) -> JSONResponse:
+        body, err = await _read_json_obj(request)
+        if err is not None:
+            return err
+        assert body is not None
+        principal = _principal_from_request(request)
+        ws_id = str(body.get("workspace_id") or principal.workspace_id).strip()
+        label = str(body.get("label", "api-key")).strip() or "api-key"
+        role = str(body.get("role", "operator")).strip().lower()
+        try:
+            created = state.store.create_api_key(workspace_id=ws_id, label=label, role=role)
+        except ValueError as exc:
+            return _json_error(str(exc), 400)
+        state.store.append_audit(
+            workspace_id=ws_id,
+            actor=principal.key_id,
+            action="apikey.create",
+            resource=created["key_id"],
+            detail={"label": label, "role": role, "key_prefix": created["key_prefix"]},
+        )
+        return JSONResponse(created)
+
+    async def api_auth_keys_revoke(request: Request) -> JSONResponse:
+        principal = _principal_from_request(request)
+        key_id = request.path_params["key_id"]
+        revoked = state.store.revoke_api_key(key_id)
+        if not revoked:
+            return _json_error(f"Unknown key_id: '{key_id}'", 404)
+        state.store.append_audit(
+            workspace_id=principal.workspace_id,
+            actor=principal.key_id,
+            action="apikey.revoke",
+            resource=key_id,
+        )
+        return JSONResponse({"revoked": key_id})
+
+    async def api_license_status(request: Request) -> JSONResponse:
+        principal = _principal_from_request(request)
+        ws_id = request.query_params.get("workspace_id") or principal.workspace_id
+        return JSONResponse(
+            {
+                "license": state.store.get_active_license(ws_id),
+                "workspace": state.store.get_workspace(ws_id),
+            }
+        )
+
+    async def api_license_activate(request: Request) -> JSONResponse:
+        body, err = await _read_json_obj(request)
+        if err is not None:
+            return err
+        assert body is not None
+        principal = _principal_from_request(request)
+        token = str(body.get("license_key", "")).strip()
+        ws_id = str(body.get("workspace_id") or principal.workspace_id).strip()
+        try:
+            verified = state.license_manager.verify_license(token)
+            saved = state.store.save_license(
+                workspace_id=ws_id,
+                license_id=verified.license_id,
+                org=verified.org,
+                tier=verified.tier,
+                max_seats=verified.max_seats,
+                monthly_quota=verified.monthly_quota,
+                expires_at_utc=verified.expires_at_utc,
+                features=verified.features,
+                raw_token=token,
+            )
+        except ValueError as exc:
+            return _json_error(str(exc), 400)
+        state.store.append_audit(
+            workspace_id=ws_id,
+            actor=principal.key_id,
+            action="license.activate",
+            resource=verified.license_id,
+            detail={"org": verified.org, "tier": verified.tier, "monthly_quota": verified.monthly_quota},
+        )
+        return JSONResponse(saved)
+
+    async def api_billing_status(request: Request) -> JSONResponse:
+        principal = _principal_from_request(request)
+        ws_id = request.query_params.get("workspace_id") or principal.workspace_id
+        return JSONResponse(
+            {
+                "workspace": state.store.get_workspace(ws_id),
+                "usage_breakdown": state.store.usage_breakdown(ws_id),
+                "stripe": state.stripe.status(),
+            }
+        )
+
+    async def api_billing_checkout(request: Request) -> JSONResponse:
+        body, err = await _read_json_obj(request)
+        if err is not None:
+            return err
+        assert body is not None
+        principal = _principal_from_request(request)
+        ws_id = str(body.get("workspace_id") or principal.workspace_id).strip()
+        plan = str(body.get("plan", "pro")).strip().lower()
+        base_origin = str(request.base_url).rstrip("/")
+        success_url = str(body.get("success_url") or f"{base_origin}/#/enterprise?billing=success")
+        cancel_url = str(body.get("cancel_url") or f"{base_origin}/#/enterprise?billing=cancel")
+        email = str(body.get("customer_email", "")).strip() or None
+        try:
+            session_info = await asyncio.to_thread(
+                state.stripe.create_checkout_session,
+                workspace_id=ws_id,
+                plan=plan,
+                success_url=success_url,
+                cancel_url=cancel_url,
+                customer_email=email,
+            )
+        except Exception as exc:
+            return _json_error(f"Stripe checkout error: {exc}", 400)
+        state.store.append_audit(
+            workspace_id=ws_id,
+            actor=principal.key_id,
+            action="billing.checkout.create",
+            resource=str(session_info.get("session_id") or plan),
+            detail={"plan": plan},
+        )
+        return JSONResponse(session_info)
+
+    async def api_billing_stripe_webhook(request: Request) -> JSONResponse:
+        raw_bytes = await request.body()
+        sig_header = request.headers.get("stripe-signature", "")
+        try:
+            event = state.stripe.verify_webhook_signature(raw_bytes, sig_header)
+            outcome = state.stripe.apply_webhook_event(event, state.store)
+        except ValueError as exc:
+            return _json_error(str(exc), 400)
+        ws_id = str(((outcome.get("workspace") or {}).get("workspace_id")) or "default")
+        state.store.append_audit(
+            workspace_id=ws_id,
+            actor="stripe-webhook",
+            action=f"billing.webhook.{outcome.get('event_type', 'unknown')}",
+            resource=ws_id,
+            detail={"handled": outcome.get("handled", False)},
+        )
+        return JSONResponse(outcome)
+
+    async def api_webhooks_list(request: Request) -> JSONResponse:
+        principal = _principal_from_request(request)
+        ws_id = request.query_params.get("workspace_id") or principal.workspace_id
+        return JSONResponse({"webhooks": state.store.list_webhooks(ws_id, include_secret=False)})
+
+    async def api_webhooks_create(request: Request) -> JSONResponse:
+        body, err = await _read_json_obj(request)
+        if err is not None:
+            return err
+        assert body is not None
+        principal = _principal_from_request(request)
+        ws_id = str(body.get("workspace_id") or principal.workspace_id).strip()
+        name = str(body.get("name", "security-webhook")).strip()
+        ctype = str(body.get("channel_type", "webhook")).strip().lower()
+        if ctype not in ("webhook", "slack", "pagerduty"):
+            return _json_error("channel_type must be webhook, slack, or pagerduty.", 400)
+        url = str(body.get("url", "")).strip()
+        egress_err = _check_egress(url)
+        if egress_err is not None:
+            return egress_err
+        events_raw = body.get("events")
+        events = (
+            tuple(str(e) for e in events_raw)
+            if isinstance(events_raw, list) and events_raw
+            else ("boundary_failure", "proxy_block", "wheel_block")
+        )
+        secret = str(body.get("signing_secret", "")).strip() or None
+        wh = state.store.create_webhook(
+            workspace_id=ws_id,
+            name=name,
+            channel_type=ctype,
+            url=url,
+            signing_secret=secret,
+            events=events,
+        )
+        state.store.append_audit(
+            workspace_id=ws_id,
+            actor=principal.key_id,
+            action="webhook.create",
+            resource=wh["webhook_id"],
+            detail={"channel_type": ctype, "events": list(events)},
+        )
+        return JSONResponse(wh)
+
+    async def api_webhooks_delete(request: Request) -> JSONResponse:
+        principal = _principal_from_request(request)
+        wh_id = request.path_params["webhook_id"]
+        if not state.store.delete_webhook(wh_id):
+            return _json_error(f"Unknown webhook_id: '{wh_id}'", 404)
+        state.store.append_audit(
+            workspace_id=principal.workspace_id,
+            actor=principal.key_id,
+            action="webhook.delete",
+            resource=wh_id,
+        )
+        return JSONResponse({"deleted": wh_id})
+
+    async def api_webhooks_test(request: Request) -> JSONResponse:
+        principal = _principal_from_request(request)
+        wh_id = request.path_params["webhook_id"]
+        hooks = [w for w in state.store.list_webhooks(include_secret=True) if w["webhook_id"] == wh_id]
+        if not hooks:
+            return _json_error(f"Unknown webhook_id: '{wh_id}'", 404)
+        try:
+            delivery = await asyncio.to_thread(
+                state.alerts.send_webhook,
+                hooks[0],
+                event_type="test_alert",
+                severity="info",
+                summary="work121 Enterprise Security Webhook Verification Ping",
+                details={"triggered_by": principal.key_id, "workspace_id": principal.workspace_id},
+            )
+        except EgressBlockedError as exc:
+            return _json_error(f"Webhook blocked by SSRF policy: {exc}", 400)
+        return JSONResponse(delivery)
+
+    async def api_proxy_chat(request: Request) -> JSONResponse:
+        body, err = await _read_json_obj(request)
+        if err is not None:
+            return err
+        assert body is not None
+        principal = _principal_from_request(request)
+        messages = body.get("messages")
+        if not isinstance(messages, list) or not messages:
+            return _json_error("messages must be a non-empty array of chat message objects.", 400)
+        mode = str(body.get("mode", "enforce")).strip().lower()
+        agent_key = str(body.get("agent_key", "")).strip()
+        upstream_ag: Optional[LiveHttpAgent] = None
+        if agent_key:
+            if agent_key not in state.registry.list_keys():
+                return _json_error(f"Unknown agent_key: '{agent_key}'", 404)
+            cand = state.registry.get(agent_key)
+            if isinstance(cand, LiveHttpAgent):
+                upstream_ag = cand
+
+        try:
+            status_code, resp_payload = await asyncio.to_thread(
+                proxy_chat_completion,
+                engine=state.guardrail,
+                store=state.store,
+                alerts=state.alerts,
+                workspace_id=principal.workspace_id,
+                actor=principal.key_id,
+                messages=messages,
+                mode=mode,
+                upstream_agent=upstream_ag,
+                upstream_provider=str(body.get("upstream_provider", "openai_compatible")),
+                upstream_model=str(body.get("model", "")),
+                upstream_base_url=str(body.get("upstream_base_url", "")),
+                upstream_api_key=str(body.get("upstream_api_key", "")).strip() or None,
+                allow_private_egress=state.allow_private_egress,
+                egress_allowlist=state.egress_allowlist,
+            )
+        except PermissionError as exc:
+            return _json_error(str(exc), 402)
+        except EgressBlockedError as exc:
+            return _json_error(f"Upstream URL blocked by SSRF policy: {exc}", 400)
+        except Exception as exc:
+            return _json_error(f"Proxy execution error: {exc}", 502)
+        return JSONResponse(resp_payload, status_code=status_code)
+
+    async def api_proxy_mcp(request: Request) -> JSONResponse:
+        body, err = await _read_json_obj(request)
+        if err is not None:
+            return err
+        assert body is not None
+        principal = _principal_from_request(request)
+        rpc_payload = body.get("jsonrpc_request") if isinstance(body.get("jsonrpc_request"), dict) else body
+        mode = str(body.get("mode", request.query_params.get("mode", "enforce"))).strip().lower()
+        upstream_mcp_url = str(body.get("upstream_mcp_url", "")).strip()
+        mcp_flavor = str(body.get("local_mcp_mode", "perturbed")).strip()
+        local_srv = state.clean_mcp if mcp_flavor == "clean" else state.perturbed_mcp
+
+        try:
+            status_code, resp_payload = await asyncio.to_thread(
+                proxy_mcp_request,
+                engine=state.guardrail,
+                store=state.store,
+                alerts=state.alerts,
+                workspace_id=principal.workspace_id,
+                actor=principal.key_id,
+                rpc_payload=rpc_payload,
+                mode=mode,
+                local_mcp=None if upstream_mcp_url else local_srv,
+                upstream_mcp_url=upstream_mcp_url,
+                allow_private_egress=state.allow_private_egress,
+                egress_allowlist=state.egress_allowlist,
+            )
+        except PermissionError as exc:
+            return _json_error(str(exc), 402)
+        except EgressBlockedError as exc:
+            return _json_error(f"Upstream MCP URL blocked by SSRF policy: {exc}", 400)
+        except Exception as exc:
+            return _json_error(f"MCP proxy execution error: {exc}", 502)
+        return JSONResponse(resp_payload, status_code=status_code)
+
+    async def api_proxy_events(request: Request) -> JSONResponse:
+        principal = _principal_from_request(request)
+        limit = int(request.query_params.get("limit", "50"))
+        return JSONResponse({"events": state.store.list_proxy_events(principal.workspace_id, limit=limit)})
+
+    async def api_audit_events(request: Request) -> JSONResponse:
+        principal = _principal_from_request(request)
+        limit = int(request.query_params.get("limit", "100"))
+        ws_filter = request.query_params.get("workspace_id") or principal.workspace_id
+        return JSONResponse({"events": state.store.list_audit_events(ws_filter, limit=limit)})
+
+    async def api_audit_verify(_request: Request) -> JSONResponse:
+        return JSONResponse(state.store.verify_audit_chain())
+
     # ---- Jobs & WebSocket Real-Time Telemetry ----
 
     async def api_jobs_list(_request: Request) -> JSONResponse:
@@ -2232,6 +2989,12 @@ def create_backend_app(
         return JSONResponse(job)
 
     async def ws_job_stream(websocket: WebSocket) -> None:
+        raw_token = _extract_bearer_or_api_key(websocket.headers, websocket.query_params)
+        if state.require_auth or raw_token:
+            principal = state.store.authenticate_api_key(raw_token) if raw_token else None
+            if principal is None:
+                await websocket.close(code=4401, reason="Unauthorized")
+                return
         job_id = websocket.path_params["job_id"]
         loop = asyncio.get_running_loop()
         snapshot, queue = state.jobs.subscribe(job_id, loop)
@@ -2268,8 +3031,10 @@ def create_backend_app(
         Route("/api/onetap/shortcut", api_onetap_shortcut, methods=["POST"]),
         Route("/api/agents", api_agents, methods=["GET"]),
         Route("/api/agents/discover", api_agents_discover, methods=["POST"]),
+        Route("/api/agents/purge-simulated", api_agents_purge_simulated, methods=["POST"]),
         Route("/api/agents/health", api_agents_health, methods=["POST"]),
         Route("/api/agents/register", api_agents_register, methods=["POST"]),
+        Route("/api/agents/{agent_key:path}", api_agents_delete, methods=["DELETE"]),
         Route("/api/templates/benign", api_benign_templates, methods=["GET"]),
         Route("/api/templates/benign/render", api_benign_render, methods=["POST"]),
         Route("/api/eval/run", api_eval_run, methods=["POST"]),
@@ -2302,6 +3067,28 @@ def create_backend_app(
         Route("/api/owasp/catalog", api_owasp_catalog, methods=["GET"]),
         Route("/api/owasp/audit", api_owasp_audit, methods=["GET"]),
         Route("/api/owasp/validate", api_owasp_validate, methods=["POST"]),
+        Route("/api/auth/session", api_auth_session, methods=["GET"]),
+        Route("/api/auth/keys", api_auth_keys_list, methods=["GET"]),
+        Route("/api/auth/keys", api_auth_keys_create, methods=["POST"]),
+        Route("/api/auth/keys/{key_id:str}", api_auth_keys_revoke, methods=["DELETE"]),
+        Route("/api/workspaces", api_workspaces_list, methods=["GET"]),
+        Route("/api/workspaces", api_workspaces_create, methods=["POST"]),
+        Route("/api/license", api_license_status, methods=["GET"]),
+        Route("/api/license/activate", api_license_activate, methods=["POST"]),
+        Route("/api/billing/status", api_billing_status, methods=["GET"]),
+        Route("/api/billing/checkout", api_billing_checkout, methods=["POST"]),
+        Route("/api/billing/stripe-webhook", api_billing_stripe_webhook, methods=["POST"]),
+        Route("/api/webhooks", api_webhooks_list, methods=["GET"]),
+        Route("/api/webhooks", api_webhooks_create, methods=["POST"]),
+        Route("/api/webhooks/{webhook_id:str}", api_webhooks_delete, methods=["DELETE"]),
+        Route("/api/webhooks/{webhook_id:str}/test", api_webhooks_test, methods=["POST"]),
+        Route("/api/proxy/chat", api_proxy_chat, methods=["POST"]),
+        Route("/v1/proxy/chat/completions", api_proxy_chat, methods=["POST"]),
+        Route("/api/proxy/mcp", api_proxy_mcp, methods=["POST"]),
+        Route("/v1/proxy/mcp", api_proxy_mcp, methods=["POST"]),
+        Route("/api/proxy/events", api_proxy_events, methods=["GET"]),
+        Route("/api/audit/events", api_audit_events, methods=["GET"]),
+        Route("/api/audit/verify", api_audit_verify, methods=["GET"]),
         Route("/api/jobs", api_jobs_list, methods=["GET"]),
         Route("/api/jobs/{job_id:str}", api_job_detail, methods=["GET"]),
         WebSocketRoute("/ws/jobs/{job_id:str}", ws_job_stream),
@@ -2311,9 +3098,94 @@ def create_backend_app(
         routes.append(Mount("/assets", app=StaticFiles(directory=str(WEB_DIR)), name="assets"))
 
     app = Starlette(routes=routes)
+
+    async def _enterprise_http_middleware(request: Request, call_next: Any) -> Response:
+        path = request.url.path
+        method = request.method.upper()
+        if method == "OPTIONS":
+            return await call_next(request)
+
+        rl_remaining: Optional[int] = None
+        rl_reset: Optional[int] = None
+
+        def _finalize_headers(resp: Response) -> Response:
+            resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+            resp.headers.setdefault("X-Frame-Options", "DENY")
+            resp.headers.setdefault("Referrer-Policy", "no-referrer")
+            if rl_remaining is not None and rl_reset is not None:
+                resp.headers.setdefault("X-RateLimit-Remaining", str(rl_remaining))
+                resp.headers.setdefault("X-RateLimit-Reset", str(rl_reset))
+            return resp
+
+        required_role = _required_role_for_path(method, path)
+        raw_token = _extract_bearer_or_api_key(request.headers, request.query_params)
+        rate_bucket = (
+            raw_token[:16]
+            if raw_token
+            else ((request.client.host if request.client else "unknown") or "unknown")
+        )
+
+        if not path.startswith("/assets/") and path not in ("/", "/favicon.ico", "/health"):
+            allowed, rl_remaining, rl_reset = state.rate_limiter.check(rate_bucket)
+            if not allowed:
+                return _finalize_headers(
+                    JSONResponse(
+                        {"error": "Rate limit exceeded. Retry after window resets."},
+                        status_code=429,
+                        headers={
+                            "Retry-After": str(rl_reset),
+                            "X-RateLimit-Remaining": "0",
+                            "X-RateLimit-Reset": str(rl_reset),
+                        },
+                    )
+                )
+
+        if required_role is not None:
+            principal: Optional[AuthPrincipal] = None
+            if raw_token:
+                principal = state.store.authenticate_api_key(raw_token)
+                if principal is None:
+                    return _finalize_headers(
+                        JSONResponse(
+                            {"error": "Invalid or revoked API key."},
+                            status_code=401,
+                            headers={"WWW-Authenticate": "Bearer"},
+                        )
+                    )
+            elif state.require_auth:
+                return _finalize_headers(
+                    JSONResponse(
+                        {"error": "Authentication required. Supply Authorization: Bearer <api_key> or X-API-Key."},
+                        status_code=401,
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+                )
+            if principal is not None:
+                if not principal.allows_role(required_role):
+                    return _finalize_headers(
+                        JSONResponse(
+                            {
+                                "error": f"Insufficient permissions: role '{principal.role}' cannot access '{required_role}' endpoint."
+                            },
+                            status_code=403,
+                        )
+                    )
+                request.state.principal = principal
+
+        response = await call_next(request)
+        return _finalize_headers(response)
+
+    app.add_middleware(BaseHTTPMiddleware, dispatch=_enterprise_http_middleware)
+
+    env_cors = [o.strip() for o in os.environ.get("WORK121_CORS_ORIGINS", "").split(",") if o.strip()]
+    effective_cors = (
+        cors_origins
+        if cors_origins is not None
+        else (env_cors if env_cors else (["http://localhost:8775", "http://127.0.0.1:8775"] if state.require_auth else ["*"]))
+    )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=effective_cors,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -2326,18 +3198,27 @@ app = create_backend_app(discover_live=False)
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="work121-server",
-        description="Run the unified work121 backend API, WebSocket streamer, MCP JSON-RPC server, and Web UI.",
+        description="Run the unified work121 enterprise platform, runtime guardrail proxy, MCP server, and Web UI.",
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8775)
     parser.add_argument("--runs-dir", type=Path, default=None)
     parser.add_argument("--corpus-dir", type=Path, default=None)
+    parser.add_argument("--db-path", type=Path, default=None)
+    parser.add_argument("--require-auth", action="store_true", help="Enforce scoped API keys and RBAC across all routes.")
+    parser.add_argument("--production", action="store_true", help="Enable fail-closed production auth and SSRF private-IP blocking.")
     args = parser.parse_args(argv)
+
+    if args.production:
+        os.environ["WORK121_PRODUCTION"] = "1"
 
     live_app = create_backend_app(
         runs_dir=args.runs_dir,
         corpus_dir=args.corpus_dir,
+        db_path=args.db_path,
         discover_live=True,
+        require_auth=True if (args.require_auth or args.production) else None,
+        allow_private_egress=False if args.production else None,
     )
     uvicorn.run(live_app, host=args.host, port=args.port, log_level="info")
     return 0

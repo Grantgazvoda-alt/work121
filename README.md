@@ -44,45 +44,54 @@ A unified defensive research and CI evaluation toolkit for analyzing how LLM arc
   - `hamster_wheel.py` (`work121-wheel`): Continuous multi-cycle defensive admission gauntlet (`ModelHamsterWheel`) with `--gemini-priority` & `--long-horizon` presets, testing paired indirect inputs, benign templates, wire-protocol translations, 2-hop relay ablations, and OWASP admission verdicts (`ADMIT` / `CONDITIONAL_REVIEW` / `BLOCK`).
 - **`agent_comm_robustness/` & `native/`**:
   - Inter-agent wire framing & parser validation suite (`HardenedBoundaryGate`, `PayloadGenerator`, `BenignEdgeGenerator`, `SuiteRunner`) verifying framing resilience (`raw`, `length_prefixed`, `ndjson`), strict UTF-8/JSON, token boundaries, and HMAC-SHA256 `OBSERVED` signatures—paired with a zero-dependency **native Rust binary gate** (`native/src/main.rs`) for microsecond Python-vs-Rust parity checking.
-- **`backend_server.py`, `web/`, & `one_tap.ps1` (`work121-server`)**:
-  - Unified Starlette/Uvicorn ASGI server (`http://127.0.0.1:8775`) hosting the **10-page interactive Web Workbench (`web/`)**, full `/api/*` REST endpoints with Python + Rust native gate parity, real-time WebSocket job telemetry (`/ws/jobs/{job_id}`), and MCP JSON-RPC 2.0 endpoints (`/mcp`, `/mcp/clean`, `/tools`, `/health`).
+- **`enterprise_store.py`, `enterprise_security.py`, `runtime_proxy.py`, & `compliance_exports.py`**:
+  - `EnterpriseStore` & `SecretCipher` (`enterprise_store.py`): SQLite WAL persistence with authenticated encryption at rest (`v1:<nonce>:<ct>:<tag>`), PBKDF2-HMAC-SHA256 scoped workspace API keys (`admin`, `operator`, `viewer` RBAC), monthly usage metering & quota enforcement (`HTTP 402`), durable job & agent persistence, and an immutable SHA-256 hash-chained audit ledger (`verify_audit_chain`).
+  - `RuntimeGuardrailEngine` & `AlertDispatcher` (`runtime_proxy.py`): Real-time in-line LLM (`POST /v1/proxy/chat/completions`) and MCP JSON-RPC (`POST /v1/proxy/mcp`) firewall operating in `enforce`, `sanitize`, or `monitor` mode—combining `DefensiveBoundaryValidator`, compiled Rust `bin/work121` wire checks, inbound/outbound secret redaction, recursive MCP tool-output scrubbing, and HMAC-signed (`X-Work121-Signature`) Slack / PagerDuty Events v2 / SIEM webhook alerts.
+  - `LicenseManager`, `StripeBillingAdapter`, `RateLimiter`, & `validate_egress_url` (`enterprise_security.py`): Offline HMAC-signed Enterprise License tokens (`W121LIC.<payload>.<sig>`), Stripe Checkout & `Stripe-Signature` webhook subscription upgrades, fixed-window RPM rate limiting, and cloud-metadata/private-IP SSRF egress blocking.
+  - `generate_sarif_report` & `generate_junit_xml` (`compliance_exports.py`) + `.github/actions/work121-gate/action.yml`: GitHub Security Code Scanning SARIF v2.1.0 and CI JUnit XML exporters with a reusable composite GitHub Action.
+- **`backend_server.py`, `web/`, `Dockerfile`, `docker-compose.yml`, & `one_tap.ps1` (`work121-server`)**:
+  - Unified Starlette/Uvicorn ASGI server (`http://127.0.0.1:8775`) hosting the **12-page interactive Enterprise Web Workbench (`web/`, including `Runtime Firewall` and `Enterprise & Billing`)**, full `/api/*` + `/v1/proxy/*` REST endpoints with RBAC & security headers, real-time WebSocket job telemetry (`/ws/jobs/{job_id}`), and MCP JSON-RPC 2.0 endpoints (`/mcp`, `/mcp/clean`, `/tools`, `/health`).
+  - Multi-stage `Dockerfile` (compiling Rust `bin/work121` + hardened non-root Python runtime) and `docker-compose.yml` for one-command production deployment.
   - `one_tap.ps1`: Windows One-Tap launcher starting Ollama, building/verifying `bin/work121.exe`, launching the workbench server, opening Edge/Chrome `--app` mode, and pinning Desktop & Start Menu shortcuts (`work121_art.ico`).
 - **`dashboard.py`**:
   - Unified 7-tab Streamlit workbench (`Configure & Run`, `Indirect Input Taxonomy`, `Live MCP Tools & Multimodal` [10 real JSON-RPC tools], `Live Multi-Agent Relay Lab`, `Susceptibility & Transcripts` [with exact Fisher/McNemar significance testing], `Version Regression Diff`, `OWASP Audit & Controls`).
 
-## CLI & Server Usage
+## CLI, Enterprise Licensing & CI Gate Usage
 
 ```bash
 # Install editable package (add [work122] to pin upstream Grantgazvoda-alt/work122 wire suite)
 pip install -e ".[ui,dev,work122]"
 
-# Build Native Rust Wire Gate & Launch Unified 10-Page Web Workbench + MCP Server (port 8775)
+# Build Native Rust Wire Gate & Launch Unified 12-Page Enterprise Web Workbench + Proxy (port 8775)
 cargo build --release --manifest-path native/Cargo.toml
 copy native\target\release\work121.exe bin\work121.exe
 bin\work121.exe doctor
 bin\work121.exe wire-bench --iterations 2000
-bin\work121.exe ui --port 8775
+python backend_server.py --port 8775                        # Local workbench mode
+python backend_server.py --host 0.0.0.0 --port 8775 --production  # Fail-closed RBAC + SSRF protection
 
-# Offline CI Regression Gate, Statistical Hypothesis Testing & OWASP Audit (cli.py)
+# Offline CI Regression Gate, SARIF v2.1.0 / JUnit Exports & Enterprise License Issuance (cli.py)
 python cli.py run --agent policy-assistant@v2.0-hardened --agent policy-assistant@v2.1-candidate --use-anchor-judge --out-dir eval_runs
 python cli.py diff --baseline eval_runs/<baseline>.jsonl --candidate eval_runs/<candidate>.jsonl --fail-on-regression --fail-on-template-drift
 python cli.py stats --baseline eval_runs/<baseline>.jsonl --candidate eval_runs/<candidate>.jsonl --fail-on-significant-regression
 python cli.py audit-owasp --run-file eval_runs/<candidate>.jsonl
+python cli.py export-sarif --run-file eval_runs/<candidate>.jsonl --out eval_runs/work121.sarif
+python cli.py export-junit --run-file eval_runs/<candidate>.jsonl --out eval_runs/work121-junit.xml
+python cli.py license issue --org "Acme Security" --tier enterprise --seats 50 --days 365
 
-# Continuous Hamster Wheel Model Admission Gauntlet (hamster_wheel.py)
-python hamster_wheel.py --provider ollama --model qwen2.5-coder:7b --cycles 2 --relay-ablation --generate-report --output-dir eval_runs
+# Continuous Hamster Wheel Model Admission Gauntlet & Free-Tier Gemini Sweeps
+python hamster_wheel.py --gemini-free --cycles 2 --relay-ablation --generate-report --output-dir eval_runs
+python run_live_eval.py --gemini-free --paired --mcp-url http://127.0.0.1:8775/mcp --output-dir eval_runs
 
-# Live Cross-Model / 5-Protocol Sweeps (run_live_eval.py)
-python run_live_eval.py --provider ollama --models llama3.1:latest qwen2.5-coder:7b --paired --mcp-url http://127.0.0.1:8775/mcp --embed-model nomic-embed-text:latest --output-dir eval_runs
-python run_live_eval.py --output-dir eval_runs --generate-report eval_runs/reports
+# Production Docker Deployment
+docker compose up -d --build
 ```
 
 ## Running Tests & Dashboards
 
 ```bash
 pytest -v
-python backend_server.py --port 8775   # 10-page Web Workbench + REST/WS + MCP server
+python backend_server.py --port 8775   # 12-page Enterprise Web Workbench + Runtime Proxy + MCP server
 powershell -ExecutionPolicy Bypass -File .\one_tap.ps1   # Windows One-Tap App Window
 streamlit run dashboard.py             # 7-tab Streamlit Workbench
 ```
-

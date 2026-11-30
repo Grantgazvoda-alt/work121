@@ -10,3 +10,8 @@ eval_runs/
 native/target/
 bin/
 .pytest_tmp_run/
+.work121_master.key
+*.db
+*.db-wal
+*.db-shm
+

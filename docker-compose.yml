@@ -1,0 +1,38 @@
+services:
+  work121:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: work121-enterprise
+    restart: unless-stopped
+    ports:
+      - "${WORK121_PORT:-8775}:8775"
+    environment:
+      WORK121_PRODUCTION: "1"
+      WORK121_REQUIRE_AUTH: "${WORK121_REQUIRE_AUTH:-true}"
+      WORK121_ALLOW_PRIVATE_EGRESS: "${WORK121_ALLOW_PRIVATE_EGRESS:-false}"
+      WORK121_EGRESS_ALLOWLIST: "${WORK121_EGRESS_ALLOWLIST:-}"
+      WORK121_CORS_ORIGINS: "${WORK121_CORS_ORIGINS:-http://localhost:8775}"
+      WORK121_RATE_LIMIT_RPM: "${WORK121_RATE_LIMIT_RPM:-120}"
+      WORK121_API_KEY: "${WORK121_API_KEY:-}"
+      WORK121_SECRET_KEY: "${WORK121_SECRET_KEY:-}"
+      WORK121_LICENSE_SIGNING_KEY: "${WORK121_LICENSE_SIGNING_KEY:-}"
+      AGENT_ORACLE_KEY: "${AGENT_ORACLE_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      VERTEX_API_KEY: "${VERTEX_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      STRIPE_SECRET_KEY: "${STRIPE_SECRET_KEY:-}"
+      STRIPE_WEBHOOK_SECRET: "${STRIPE_WEBHOOK_SECRET:-}"
+      STRIPE_PRICE_PRO: "${STRIPE_PRICE_PRO:-}"
+      STRIPE_PRICE_ENTERPRISE: "${STRIPE_PRICE_ENTERPRISE:-}"
+    volumes:
+      - work121_data:/data
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+
+volumes:
+  work121_data:

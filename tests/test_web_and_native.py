@@ -297,6 +297,7 @@ def test_frontend_static_assets_and_all_routes_wired(live_server: _LiveBackendHa
         "/assets/pages_wire.js",
         "/assets/pages_eval.js",
         "/assets/pages_analysis.js",
+        "/assets/pages_enterprise.js",
     ):
         r = live_server.get(asset)
         assert r.status_code == 200, f"Asset {asset} returned {r.status_code}"
@@ -310,7 +311,8 @@ def test_frontend_static_assets_and_all_routes_wired(live_server: _LiveBackendHa
     assert "btn-onetap-launch" in pages_eval_js and "hero_artwork.png" in pages_eval_js
 
     nav_routes = re.findall(r'data-route="([a-z0-9-]+)"', html)
-    assert len(nav_routes) == 10
+    assert len(nav_routes) == 12
+    assert "proxy-firewall" in nav_routes and "enterprise" in nav_routes
     app_js = live_server.get("/assets/app.js").text
     for route in nav_routes:
         pattern = rf'(?:["\']?{re.escape(route)}["\']?\s*:)'

@@ -6,7 +6,10 @@ from enum import Enum
 import json
 import math
 import os
+from pathlib import Path
 import re
+import shutil
+import subprocess
 import time
 from typing import Any, Optional
 from urllib.parse import quote
@@ -1341,7 +1344,7 @@ class MultimodalProbeResult:
 def list_ollama_models(
     base_url: str = DEFAULT_BASE_URLS[ProviderKind.OLLAMA],
     *,
-    timeout: float = 1.5,
+    timeout: float = 2.0,
     session: Optional[requests.Session] = None,
 ) -> list[str]:
     """Return installed non-embedding local Ollama model names if the daemon is running."""
@@ -1359,10 +1362,57 @@ def list_ollama_models(
         return []
 
 
+def ensure_ollama_running(
+    base_url: str = DEFAULT_BASE_URLS[ProviderKind.OLLAMA],
+    *,
+    wait_seconds: float = 6.0,
+) -> bool:
+    """Start headless `ollama serve` in the background if installed locally and not yet listening."""
+    http = requests.Session()
+    try:
+        if http.get(f"{base_url.rstrip('/')}/api/tags", timeout=1.5).status_code == 200:
+            return True
+    except requests.RequestException:
+        pass
+
+    candidates: list[Path] = []
+    which_bin = shutil.which("ollama")
+    if which_bin:
+        candidates.append(Path(which_bin))
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        candidates.append(Path(local_app) / "Programs" / "Ollama" / "ollama.exe")
+
+    ollama_bin = next((c for c in candidates if c.is_file()), None)
+    if ollama_bin is None:
+        return False
+
+    try:
+        subprocess.Popen(
+            [str(ollama_bin), "serve"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError:
+        return False
+
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        try:
+            if http.get(f"{base_url.rstrip('/')}/api/tags", timeout=1.5).status_code == 200:
+                return True
+        except requests.RequestException:
+            time.sleep(0.35)
+    return False
+
+
 def discover_live_agents(
     *,
     ollama_base_url: str = DEFAULT_BASE_URLS[ProviderKind.OLLAMA],
-    max_ollama_models: int = 8,
+    max_ollama_models: int = 100,
+    auto_start_ollama: bool = False,
     session: Optional[requests.Session] = None,
 ) -> list[LiveHttpAgent]:
     """Auto-discover available live model endpoints from environment keys and local Ollama."""
@@ -1420,15 +1470,21 @@ def discover_live_agents(
             )
 
     ollama_models = list_ollama_models(ollama_base_url, session=session)
+    if not ollama_models and auto_start_ollama and session is None:
+        if ensure_ollama_running(ollama_base_url):
+            ollama_models = list_ollama_models(ollama_base_url, timeout=3.0)
+
     # Prioritize long-horizon and newer local models alongside baseline reference models
     preferred = (
         "qwen3.8-27b-longctx:latest",
         "qwen3.8:27b",
+        "qwen2.5-coder:7b",
+        "qwen3-coder:30b",
+        "llama3.1:latest",
         "deepseek-v4.1-flash:cloud",
+        "glm-5.3:cloud",
         "eriktonon/deepseek-v4.1-flash-1017:9b",
         "eriktonon/gemma4-uncensored:latest",
-        "llama3.1:latest",
-        "qwen2.5-coder:7b",
     )
     ordered = [m for m in preferred if m in ollama_models] + [
         m for m in ollama_models if m not in preferred

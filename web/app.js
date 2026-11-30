@@ -15,6 +15,10 @@ import {
   renderRegressionDiffPage,
   renderSusceptibilityPage,
 } from "./pages_analysis.js";
+import {
+  renderEnterprisePage,
+  renderProxyFirewallPage,
+} from "./pages_enterprise.js";
 
 const ROUTES = {
   overview: {
@@ -66,6 +70,16 @@ const ROUTES = {
     title: "OWASP Audit & Controls",
     subtitle: "Automated OWASP LLM Top 10 remediation plans and interactive boundary validator",
     render: renderOwaspPage,
+  },
+  "proxy-firewall": {
+    title: "Runtime Firewall & MCP Proxy",
+    subtitle: "In-line LLM chat and MCP JSON-RPC guardrail proxy backed by Rust wire gate and secret redaction",
+    render: renderProxyFirewallPage,
+  },
+  enterprise: {
+    title: "Enterprise Control Plane",
+    subtitle: "Workspaces, scoped RBAC API keys, signed licenses, Stripe billing, alerts, SARIF/JUnit, and SHA-256 audit log",
+    render: renderEnterprisePage,
   },
 };
 
