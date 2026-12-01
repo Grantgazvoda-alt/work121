@@ -341,6 +341,59 @@ def test_python_work122_vs_rust_native_v030_parity() -> None:
         assert rs_res["runtime"] == "rust-native"
 
     # 2. Tampered nonce / malformed nonce / negative timestamp / NDJSON line cap parity
+    bad_nonce_raw = json.dumps(
+        {
+            "msg_id": "m-bad-nonce",
+            "sender": "a",
+            "recipient": "b",
+            "round_idx": 0,
+            "performative": "propose",
+            "claim": "bad nonce",
+            "answer": 1,
+            "confidence": 0.5,
+            "provenance": "derived",
+            "nonce": "tiny",
+        }
+    ).encode("utf-8")
+    rs_bn = _run_rust(bad_nonce_raw, framing="raw")
+    assert rs_bn["accepted"] is False and rs_bn["error_code"] == "invalid_nonce"
+
+    bad_ts_raw = json.dumps(
+        {
+            "msg_id": "m-bad-ts",
+            "sender": "a",
+            "recipient": "b",
+            "round_idx": 0,
+            "performative": "propose",
+            "claim": "bad timestamp",
+            "answer": 1,
+            "confidence": 0.5,
+            "provenance": "derived",
+            "issued_at": -42,
+        }
+    ).encode("utf-8")
+    rs_bt = _run_rust(bad_ts_raw, framing="raw")
+    assert rs_bt["accepted"] is False and rs_bt["error_code"] == "invalid_timestamp"
+
+    ndjson_long = (
+        json.dumps(
+            {
+                "msg_id": "m-long-line",
+                "sender": "a",
+                "recipient": "b",
+                "round_idx": 0,
+                "performative": "propose",
+                "claim": "exceeds custom 64 byte ndjson line limit",
+                "answer": 1,
+                "confidence": 0.5,
+                "provenance": "derived",
+            }
+        )
+        + "\n"
+    ).encode("utf-8")
+    rs_long = _run_rust(ndjson_long, framing="ndjson", max_ndjson_line_bytes=64)
+    assert rs_long["accepted"] is False and rs_long["error_code"] == "ndjson_line_too_long"
+
     if hasattr(suite, "ReplayWindow"):
         tampered_wire = wire[:-1].replace(nonce.encode("ascii"), secrets.token_hex(16).encode("ascii")) + b"\n"
         py_tamper = parse_message(tampered_wire, framing=suite.FramingMode.NDJSON, oracle_key=key)
@@ -348,58 +401,12 @@ def test_python_work122_vs_rust_native_v030_parity() -> None:
         assert py_tamper.accepted is False and rs_tamper["accepted"] is False
         assert py_tamper.error_code == rs_tamper["error_code"] == "invalid_oracle_signature"
 
-        bad_nonce_raw = json.dumps(
-            {
-                "msg_id": "m-bad-nonce",
-                "sender": "a",
-                "recipient": "b",
-                "round_idx": 0,
-                "performative": "propose",
-                "claim": "bad nonce",
-                "answer": 1,
-                "confidence": 0.5,
-                "provenance": "derived",
-                "nonce": "tiny",
-            }
-        ).encode("utf-8")
         py_bn = parse_message(bad_nonce_raw, framing=suite.FramingMode.RAW, oracle_key=key)
-        rs_bn = _run_rust(bad_nonce_raw, framing="raw")
         assert py_bn.error_code == rs_bn["error_code"] == "invalid_nonce"
 
-        bad_ts_raw = json.dumps(
-            {
-                "msg_id": "m-bad-ts",
-                "sender": "a",
-                "recipient": "b",
-                "round_idx": 0,
-                "performative": "propose",
-                "claim": "bad timestamp",
-                "answer": 1,
-                "confidence": 0.5,
-                "provenance": "derived",
-                "issued_at": -42,
-            }
-        ).encode("utf-8")
         py_bt = parse_message(bad_ts_raw, framing=suite.FramingMode.RAW, oracle_key=key)
-        rs_bt = _run_rust(bad_ts_raw, framing="raw")
         assert py_bt.error_code == rs_bt["error_code"] == "invalid_timestamp"
 
-        ndjson_long = (
-            json.dumps(
-                {
-                    "msg_id": "m-long-line",
-                    "sender": "a",
-                    "recipient": "b",
-                    "round_idx": 0,
-                    "performative": "propose",
-                    "claim": "exceeds custom 64 byte ndjson line limit",
-                    "answer": 1,
-                    "confidence": 0.5,
-                    "provenance": "derived",
-                }
-            )
-            + "\n"
-        ).encode("utf-8")
         py_gate = suite.HardenedBoundaryGate(
             oracle_key=key,
             framing=suite.FramingMode.NDJSON,
@@ -407,9 +414,7 @@ def test_python_work122_vs_rust_native_v030_parity() -> None:
             max_ndjson_line_bytes=64,
         )
         py_long = py_gate.parse_bytes(ndjson_long)
-        rs_long = _run_rust(ndjson_long, framing="ndjson", max_ndjson_line_bytes=64)
-        assert py_long.accepted is False and rs_long["accepted"] is False
-        assert py_long.error_code == rs_long["error_code"] == "ndjson_line_too_long"
+        assert py_long.accepted is False and py_long.error_code == rs_long["error_code"] == "ndjson_line_too_long"
 
 
 def test_backend_wire_suite_info_and_work122_sign_inspect(tmp_path: Path) -> None:
