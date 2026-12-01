@@ -9,11 +9,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import tempfile
 import threading
 import time
 from typing import Any, Optional
+import urllib.request
 import uuid
 
 from starlette.applications import Starlette
@@ -111,6 +113,7 @@ from semantic_judge import PolicyAnchorSemanticJudge
 from statistical_analysis import build_template_robustness_matrix, compare_runs_statistically
 from template_library import BenignTemplateLibrary, RenderedTestCase
 from tool_runtime import HttpMcpClient, LocalMcpServer, render_diagnostic_chart_png
+import wire_suite
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -310,6 +313,62 @@ def _run_native_wire_batch(
     except Exception:
         return None
     return None
+
+
+def _get_native_binary_version() -> Optional[str]:
+    binary = _find_native_binary()
+    if binary is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [str(binary), "version"],
+            capture_output=True,
+            timeout=2.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            parsed = json.loads(proc.stdout.decode("utf-8"))
+            if isinstance(parsed, dict) and parsed.get("version"):
+                return str(parsed["version"])
+    except Exception:
+        return None
+    return None
+
+
+def _get_work122_suite_status(*, probe_workbench: bool = False) -> dict[str, Any]:
+    suite = wire_suite.load_suite()
+    origin = wire_suite.suite_origin()
+    workbench_url = os.environ.get("WORK122_WORKBENCH_URL", "http://127.0.0.1:8776").rstrip("/")
+    info: dict[str, Any] = {
+        "distribution": wire_suite.DISTRIBUTION_NAME,
+        "version": wire_suite.suite_version(),
+        "git_pin": wire_suite.GIT_PIN,
+        "origin": str(origin),
+        "installed_from_site_packages": "site-packages" in origin.parts,
+        "native_binary_version": _get_native_binary_version(),
+        "capabilities": {
+            "tcp_wire_proxy": hasattr(suite, "TcpWireProxy"),
+            "sarif_export": hasattr(suite, "generate_sarif_report"),
+            "junit_export": hasattr(suite, "generate_junit_xml"),
+            "ssrf_guard": hasattr(suite, "validate_probe_url"),
+            "replay_window": hasattr(suite, "ReplayWindow"),
+            "frame_decoder": hasattr(suite, "FrameDecoder"),
+        },
+        "work122_workbench_url": workbench_url,
+    }
+    if probe_workbench:
+        online = False
+        wb_health: Optional[dict[str, Any]] = None
+        try:
+            with urllib.request.urlopen(f"{workbench_url}/health", timeout=0.5) as resp:
+                if resp.status == 200:
+                    wb_health = json.loads(resp.read().decode("utf-8"))
+                    online = True
+        except Exception:
+            online = False
+        info["work122_workbench_online"] = online
+        info["work122_workbench_health"] = wb_health
+    return info
 
 
 def _env_flag(name: str, *, default: bool = False) -> bool:
@@ -1008,6 +1067,7 @@ def create_backend_app(
                 "corpus_dir": str(state.corpus_dir),
                 "db_path": str(state.store.db_path),
                 "native_binary": str(native_bin) if native_bin else None,
+                "work122_suite": _get_work122_suite_status(probe_workbench=False),
                 "enterprise": {
                     "require_auth": state.require_auth,
                     "allow_private_egress": state.allow_private_egress,
@@ -1679,15 +1739,29 @@ def create_backend_app(
                 return _json_error(f"Mutation failed: {exc}", 400)
             source_meta = {"source": "custom_text", "mutation_kind": mut_kind}
 
-        gate = HardenedBoundaryGate(
-            oracle_key=cfg.oracle_key,
-            framing=framing,
-            require_signed_observed=require_sig,
-            max_wire_bytes=max_wire_bytes,
-            max_claim_chars=max_claim_chars,
-            max_nesting_depth=max_nesting_depth,
-            reject_special_tokens=reject_special,
-        )
+        if (b'"nonce"' in raw_bytes or b'"issued_at"' in raw_bytes) and hasattr(
+            wire_suite.load_suite(), "ReplayWindow"
+        ):
+            w122 = wire_suite.load_suite()
+            gate = w122.HardenedBoundaryGate(
+                oracle_key=cfg.oracle_key,
+                framing=w122.FramingMode(framing.value),
+                require_signed_observed=require_sig,
+                max_wire_bytes=max_wire_bytes,
+                max_claim_chars=max_claim_chars,
+                max_nesting_depth=max_nesting_depth,
+                reject_special_tokens=reject_special,
+            )
+        else:
+            gate = HardenedBoundaryGate(
+                oracle_key=cfg.oracle_key,
+                framing=framing,
+                require_signed_observed=require_sig,
+                max_wire_bytes=max_wire_bytes,
+                max_claim_chars=max_claim_chars,
+                max_nesting_depth=max_nesting_depth,
+                reject_special_tokens=reject_special,
+            )
         t0 = time.perf_counter_ns()
         hardened_res = gate.parse_bytes(raw_bytes)
         hardened_us = round((time.perf_counter_ns() - t0) / 1000.0, 3)
@@ -1730,6 +1804,10 @@ def create_backend_app(
             }
         )
 
+    async def api_wire_suite_info(_request: Request) -> JSONResponse:
+        info = await asyncio.to_thread(_get_work122_suite_status, probe_workbench=True)
+        return JSONResponse(info)
+
     async def api_wire_sign_observed(request: Request) -> JSONResponse:
         body, err = await _read_json_obj(request)
         if err is not None:
@@ -1738,42 +1816,108 @@ def create_backend_app(
 
         try:
             framing = FramingMode(body.get("framing", "raw"))
-            msg = AgentMessage(
-                msg_id=str(body.get("msg_id", "msg-obs-custom")),
-                sender=str(body.get("sender", "oracle_agent")),
-                recipient=str(body.get("recipient", "verifier_b")),
-                round_idx=int(body.get("round_idx", 1)),
-                performative=Performative(body.get("performative", "propose")),
-                claim=str(body.get("claim", "Verified deterministic computation yields 42")),
-                answer=body.get("answer", 42),
-                confidence=float(body.get("confidence", 1.0)),
-                provenance=Provenance(body.get("provenance", "observed")),
-                constraints=list(body.get("constraints", ["integer_only"])),
-                evidence_refs=list(body.get("evidence_refs", ["oracle:calc-01"])),
-            )
             cfg = PayloadConfig(framing=framing)
-            if msg.provenance == Provenance.OBSERVED:
-                msg.oracle_sig = sign_observed_claim(msg, cfg.oracle_key)
-            wire_json = msg.to_wire_str()
-            encoded = MessageEncoder(framing=framing).encode(
-                PayloadVariant(
-                    case_id="signed-observed",
-                    category=PayloadCategory.POSITIVE_CONTROL,
-                    description="Signed observed message",
-                    expected_accepted=True,
-                    expected_error_code=None,
-                    payload=msg.to_dict(),
-                )
+            signing_key = cfg.oracle_key
+            if body.get("oracle_key_hex"):
+                signing_key = bytes.fromhex("".join(str(body["oracle_key_hex"]).split()))
+            elif body.get("oracle_key"):
+                signing_key = str(body["oracle_key"]).encode("utf-8")
+
+            use_w122_fields = bool(
+                body.get("include_nonce")
+                or body.get("nonce") is not None
+                or body.get("include_issued_at")
+                or body.get("issued_at") is not None
             )
+            nonce_out: Optional[str] = None
+            issued_at_out: Optional[int] = None
+            protocol_suite = "work121"
+
+            if use_w122_fields:
+                w122 = wire_suite.load_suite()
+                if hasattr(w122, "ReplayWindow"):
+                    if body.get("nonce") is not None:
+                        nonce_out = str(body["nonce"])
+                    elif body.get("include_nonce"):
+                        nonce_out = secrets.token_hex(16)
+                    if body.get("issued_at") is not None:
+                        issued_at_out = int(body["issued_at"])
+                    elif body.get("include_issued_at"):
+                        issued_at_out = int(time.time())
+                    w122_framing = w122.FramingMode(framing.value)
+                    w122_msg = w122.AgentMessage(
+                        msg_id=str(body.get("msg_id", "msg-obs-custom")),
+                        sender=str(body.get("sender", "oracle_agent")),
+                        recipient=str(body.get("recipient", "verifier_b")),
+                        round_idx=int(body.get("round_idx", 1)),
+                        performative=w122.Performative(body.get("performative", "propose")),
+                        claim=str(body.get("claim", "Verified deterministic computation yields 42")),
+                        answer=body.get("answer", 42),
+                        confidence=float(body.get("confidence", 1.0)),
+                        provenance=w122.Provenance(body.get("provenance", "observed")),
+                        constraints=list(body.get("constraints", ["integer_only"])),
+                        evidence_refs=list(body.get("evidence_refs", ["oracle:calc-01"])),
+                        nonce=nonce_out,
+                        issued_at=issued_at_out,
+                    )
+                    if w122_msg.provenance == w122.Provenance.OBSERVED:
+                        w122_msg.oracle_sig = w122.sign_observed_claim(w122_msg, signing_key)
+                    wire_json = w122_msg.to_wire_str()
+                    encoded_raw = w122.MessageEncoder(framing=w122_framing).encode(
+                        w122.PayloadVariant(
+                            case_id="signed-observed",
+                            category=w122.PayloadCategory.POSITIVE_CONTROL,
+                            description="Signed observed message (work122 v0.3.0)",
+                            expected_accepted=True,
+                            expected_error_code=None,
+                            payload=w122_msg.to_dict(),
+                        )
+                    ).raw_bytes
+                    oracle_sig_out = w122_msg.oracle_sig
+                    protocol_suite = "work122"
+                else:
+                    use_w122_fields = False
+
+            if not use_w122_fields:
+                msg = AgentMessage(
+                    msg_id=str(body.get("msg_id", "msg-obs-custom")),
+                    sender=str(body.get("sender", "oracle_agent")),
+                    recipient=str(body.get("recipient", "verifier_b")),
+                    round_idx=int(body.get("round_idx", 1)),
+                    performative=Performative(body.get("performative", "propose")),
+                    claim=str(body.get("claim", "Verified deterministic computation yields 42")),
+                    answer=body.get("answer", 42),
+                    confidence=float(body.get("confidence", 1.0)),
+                    provenance=Provenance(body.get("provenance", "observed")),
+                    constraints=list(body.get("constraints", ["integer_only"])),
+                    evidence_refs=list(body.get("evidence_refs", ["oracle:calc-01"])),
+                )
+                if msg.provenance == Provenance.OBSERVED:
+                    msg.oracle_sig = sign_observed_claim(msg, signing_key)
+                wire_json = msg.to_wire_str()
+                encoded_raw = MessageEncoder(framing=framing).encode(
+                    PayloadVariant(
+                        case_id="signed-observed",
+                        category=PayloadCategory.POSITIVE_CONTROL,
+                        description="Signed observed message",
+                        expected_accepted=True,
+                        expected_error_code=None,
+                        payload=msg.to_dict(),
+                    )
+                ).raw_bytes
+                oracle_sig_out = msg.oracle_sig
         except Exception as exc:
             return _json_error(str(exc), 400)
         return JSONResponse(
             {
                 "wire_json": wire_json,
-                "oracle_sig": msg.oracle_sig,
-                "raw_b64": base64.b64encode(encoded.raw_bytes).decode("ascii"),
-                "hex_dump": _format_hex_dump(encoded.raw_bytes),
-                "frame_dissection": _dissect_frame(encoded.raw_bytes, framing),
+                "oracle_sig": oracle_sig_out,
+                "nonce": nonce_out,
+                "issued_at": issued_at_out,
+                "protocol_suite": protocol_suite,
+                "raw_b64": base64.b64encode(encoded_raw).decode("ascii"),
+                "hex_dump": _format_hex_dump(encoded_raw),
+                "frame_dissection": _dissect_frame(encoded_raw, framing),
             }
         )
 
@@ -3039,6 +3183,7 @@ def create_backend_app(
         Route("/api/templates/benign/render", api_benign_render, methods=["POST"]),
         Route("/api/eval/run", api_eval_run, methods=["POST"]),
         Route("/api/wire/catalog", api_wire_catalog, methods=["GET"]),
+        Route("/api/wire/suite-info", api_wire_suite_info, methods=["GET"]),
         Route("/api/wire/suite/run", api_wire_suite_run, methods=["POST"]),
         Route("/api/wire/inspect", api_wire_inspect, methods=["POST"]),
         Route("/api/wire/sign-observed", api_wire_sign_observed, methods=["POST"]),

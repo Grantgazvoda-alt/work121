@@ -16,7 +16,7 @@ from pathlib import Path
 from types import ModuleType
 
 DISTRIBUTION_NAME = "agent-comm-robustness"
-_DEFAULT_GIT_PIN = "2c2e7a3565d581354ff4da6f019a220ed6967689"
+_DEFAULT_GIT_PIN = "aca86cb9d2901f6153638504a0c719e54f0583e5"
 _PIN_PREFIX = f"{DISTRIBUTION_NAME} @ git+https://github.com/Grantgazvoda-alt/work122.git@"
 
 
@@ -97,7 +97,7 @@ def suite_version() -> str:
     try:
         return importlib.metadata.version(DISTRIBUTION_NAME)
     except importlib.metadata.PackageNotFoundError:
-        return "0.2.0"
+        return "0.3.0"
 
 
 def suite_origin() -> Path:

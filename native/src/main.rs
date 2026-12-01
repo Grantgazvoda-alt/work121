@@ -45,6 +45,7 @@ struct GateConfig {
     framing: FramingMode,
     require_signed_observed: bool,
     max_wire_bytes: usize,
+    max_ndjson_line_bytes: Option<usize>,
     max_claim_chars: usize,
     max_nesting_depth: usize,
     reject_special_tokens: bool,
@@ -57,6 +58,7 @@ impl Default for GateConfig {
             framing: FramingMode::Raw,
             require_signed_observed: true,
             max_wire_bytes: 32_768,
+            max_ndjson_line_bytes: None,
             max_claim_chars: 8_192,
             max_nesting_depth: 8,
             reject_special_tokens: true,
@@ -704,6 +706,12 @@ fn is_valid_identifier(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
 }
 
+fn is_valid_nonce(s: &str) -> bool {
+    (8..=128).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
 fn is_lower_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -852,6 +860,14 @@ fn parse_bytes(raw: &[u8], cfg: &GateConfig) -> ParseOutcome {
                     "NDJSON frame contains embedded CR/LF delimiter",
                 );
             }
+            if let Some(limit) = cfg.max_ndjson_line_bytes {
+                if limit < cfg.max_wire_bytes && b.len() > limit {
+                    return reject(
+                        "ndjson_line_too_long",
+                        format!("NDJSON line is {} bytes; limit is {limit}", b.len()),
+                    );
+                }
+            }
             b
         }
     };
@@ -905,9 +921,9 @@ fn parse_bytes(raw: &[u8], cfg: &GateConfig) -> ParseOutcome {
     const REQUIRED: [&str; 9] = [
         "msg_id", "sender", "recipient", "round_idx", "performative", "claim", "answer", "confidence", "provenance",
     ];
-    const ALLOWED: [&str; 12] = [
+    const ALLOWED: [&str; 14] = [
         "msg_id", "sender", "recipient", "round_idx", "performative", "claim", "answer", "confidence", "provenance",
-        "constraints", "evidence_refs", "oracle_sig",
+        "constraints", "evidence_refs", "oracle_sig", "nonce", "issued_at",
     ];
 
     let missing: Vec<&str> = REQUIRED.iter().copied().filter(|k| !fields.contains_key(k)).collect();
@@ -1003,6 +1019,29 @@ fn parse_bytes(raw: &[u8], cfg: &GateConfig) -> ParseOutcome {
         }
     }
 
+    let has_replay_field_keys = fields.contains_key("nonce") || fields.contains_key("issued_at");
+    let nonce_val: Option<&str> = match fields.get("nonce") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::Str(s)) if is_valid_nonce(&s.text) => Some(s.text.as_str()),
+        Some(_) => {
+            return reject(
+                "invalid_nonce",
+                "nonce must be 8-128 characters from [A-Za-z0-9_.:-]",
+            );
+        }
+    };
+
+    let issued_at_val: Option<i64> = match fields.get("issued_at") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::Int(i)) if *i >= 0 => Some(*i),
+        Some(_) => {
+            return reject(
+                "invalid_timestamp",
+                "issued_at must be a unix timestamp in range [0, 2^63-1]",
+            );
+        }
+    };
+
     let oracle_sig = match fields.get("oracle_sig") {
         None | Some(JsonValue::Null) => None,
         Some(JsonValue::Str(s)) => Some(s.text.as_str()),
@@ -1041,7 +1080,7 @@ fn parse_bytes(raw: &[u8], cfg: &GateConfig) -> ParseOutcome {
                 Some(v) => v.clone(),
                 None => Vec::new(),
             };
-            let canonical_obj = JsonValue::Object(vec![
+            let base_entries = vec![
                 (
                     JsonStr { text: "answer".to_string(), has_lone_surrogate: false },
                     answer_val.clone(),
@@ -1080,11 +1119,37 @@ fn parse_bytes(raw: &[u8], cfg: &GateConfig) -> ParseOutcome {
                     JsonStr { text: "round_idx".to_string(), has_lone_surrogate: false },
                     JsonValue::Int(round_idx),
                 ),
-            ]);
-            let mut canonical = String::new();
-            write_canonical_json(&canonical_obj, &mut canonical);
-            let expected_hex = hmac_sha256_hex(&cfg.oracle_key, canonical.as_bytes());
-            if !constant_time_eq(expected_hex.as_bytes(), sig.as_bytes()) {
+            ];
+
+            // Primary: work122 v0.3.0 10-key canonical JSON (includes issued_at + nonce)
+            let mut work122_entries = base_entries.clone();
+            work122_entries.push((
+                JsonStr { text: "issued_at".to_string(), has_lone_surrogate: false },
+                match issued_at_val {
+                    Some(ts) => JsonValue::Int(ts),
+                    None => JsonValue::Null,
+                },
+            ));
+            work122_entries.push((
+                JsonStr { text: "nonce".to_string(), has_lone_surrogate: false },
+                match nonce_val {
+                    Some(n) => JsonValue::Str(JsonStr { text: n.to_string(), has_lone_surrogate: false }),
+                    None => JsonValue::Null,
+                },
+            ));
+            let mut canonical_w122 = String::new();
+            write_canonical_json(&JsonValue::Object(work122_entries), &mut canonical_w122);
+            let expected_w122 = hmac_sha256_hex(&cfg.oracle_key, canonical_w122.as_bytes());
+
+            let mut sig_valid = constant_time_eq(expected_w122.as_bytes(), sig.as_bytes());
+            if !sig_valid && !has_replay_field_keys {
+                // Legacy work121 8-key fallback only when neither nonce nor issued_at is in the frame
+                let mut canonical_legacy = String::new();
+                write_canonical_json(&JsonValue::Object(base_entries), &mut canonical_legacy);
+                let expected_legacy = hmac_sha256_hex(&cfg.oracle_key, canonical_legacy.as_bytes());
+                sig_valid = constant_time_eq(expected_legacy.as_bytes(), sig.as_bytes());
+            }
+            if !sig_valid {
                 return reject("invalid_oracle_signature", "HMAC signature verification failed");
             }
         }
@@ -1298,6 +1363,14 @@ fn parse_wire_flags(args: &[String]) -> Result<(GateConfig, Option<Vec<u8>>, boo
                     .and_then(|s| s.parse().ok())
                     .ok_or("Invalid --max-wire-bytes")?;
             }
+            "--max-ndjson-line-bytes" => {
+                i += 1;
+                cfg.max_ndjson_line_bytes = Some(
+                    args.get(i)
+                        .and_then(|s| s.parse().ok())
+                        .ok_or("Invalid --max-ndjson-line-bytes")?,
+                );
+            }
             "--max-claim-chars" => {
                 i += 1;
                 cfg.max_claim_chars = args
@@ -1380,6 +1453,7 @@ fn cmd_wire_check_or_batch(subcmd: &str, args: &[String]) -> i32 {
                     }
                 }
                 "--max-wire-bytes" => { i += 1; cfg.max_wire_bytes = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(32_768); }
+                "--max-ndjson-line-bytes" => { i += 1; cfg.max_ndjson_line_bytes = args.get(i).and_then(|s| s.parse().ok()); }
                 "--max-claim-chars" => { i += 1; cfg.max_claim_chars = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(8_192); }
                 "--max-nesting-depth" => { i += 1; cfg.max_nesting_depth = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(8); }
                 "--require-signed-observed" => { i += 1; if let Some(v) = args.get(i) { cfg.require_signed_observed = parse_bool_flag(v).unwrap_or(true); } }
@@ -1642,8 +1716,10 @@ fn cmd_doctor() -> i32 {
             println!("saved_runs:     {runs_count} jsonl");
             println!("corpus_docs:    {corpus_count} md");
             let mcp_up = raw_tcp_http_request("127.0.0.1", 8775, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:8775\r\nConnection: close\r\n\r\n").is_ok();
+            let work122_up = raw_tcp_http_request("127.0.0.1", 8776, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:8776\r\nConnection: close\r\n\r\n").is_ok();
             let ollama_up = raw_tcp_http_request("127.0.0.1", 11434, "GET /api/tags HTTP/1.1\r\nHost: 127.0.0.1:11434\r\nConnection: close\r\n\r\n").is_ok();
             println!("server_8775:    {}", if mcp_up { "ONLINE" } else { "offline" });
+            println!("work122_8776:   {}", if work122_up { "ONLINE" } else { "offline" });
             println!("ollama_11434:   {}", if ollama_up { "ONLINE" } else { "offline" });
             0
         }
@@ -1782,6 +1858,9 @@ UNIFIED WORKBENCH & PYTHON SUITE COMMANDS:
   diff         Compare JSONL runs for regressions/drift (cli.py diff)
   stats        Run exact Fisher/McNemar significance tests (cli.py stats)
   audit-owasp  Generate OWASP LLM Top 10 remediation report (cli.py audit-owasp)
+  export-sarif Export SARIF v2.1.0 security report (cli.py export-sarif)
+  export-junit Export JUnit XML CI test report (cli.py export-junit)
+  license      Issue/verify offline Ed25519/HMAC enterprise licenses (cli.py license)
   live         Run live cross-model evaluation (run_live_eval.py)
   wheel        Run ModelHamsterWheel admission gauntlet (hamster_wheel.py)
   robustness   Run agent_comm_robustness wire parser suite
@@ -1810,7 +1889,9 @@ fn main() {
         "ui" => cmd_serve_or_ui(rest, true),
         "serve" => cmd_serve_or_ui(rest, false),
         "streamlit" => delegate_python(&["-m", "streamlit", "run", "dashboard.py"], rest),
-        "run" | "diff" | "stats" | "audit-owasp" => delegate_python(&["cli.py", subcmd], rest),
+        "run" | "diff" | "stats" | "audit-owasp" | "export-sarif" | "export-junit" | "license" => {
+            delegate_python(&["cli.py", subcmd], rest)
+        }
         "live" => delegate_python(&["run_live_eval.py"], rest),
         "wheel" => delegate_python(&["hamster_wheel.py"], rest),
         "robustness" => delegate_python(&["-m", "agent_comm_robustness"], rest),
@@ -1870,5 +1951,54 @@ mod tests {
         assert_eq!(base64_decode("Zm9v").unwrap(), b"foo");
         assert_eq!(base64_decode("Zm8=").unwrap(), b"fo");
         assert_eq!(base64_decode("Zg==").unwrap(), b"f");
+    }
+
+    #[test]
+    fn test_work122_nonce_issued_at_hmac_and_validation() {
+        let key = b"work122-v030-parity-secret-key-32b";
+        let cfg = GateConfig {
+            oracle_key: key.to_vec(),
+            ..Default::default()
+        };
+        let canonical = r#"{"answer":42,"answer_type":"int","claim":"Observed 42","constraints":["int"],"domain":"agent-protocol-v1:observed","issued_at":1700000000,"msg_id":"msg-w122-1","nonce":"nonce-12345678","provenance":"observed","round_idx":1}"#;
+        let sig = hmac_sha256_hex(key, canonical.as_bytes());
+        let ok_wire = format!(
+            r#"{{"msg_id":"msg-w122-1","sender":"agent_a","recipient":"agent_b","round_idx":1,"performative":"propose","claim":"Observed 42","answer":42,"confidence":1.0,"provenance":"observed","constraints":["int"],"evidence_refs":[],"nonce":"nonce-12345678","issued_at":1700000000,"oracle_sig":"{sig}"}}"#
+        );
+        let out_ok = parse_bytes(ok_wire.as_bytes(), &cfg);
+        assert!(out_ok.accepted, "expected valid work122 frame, got: {:?}", out_ok);
+
+        // Tampered nonce must fail signature check (no legacy fallback when nonce/issued_at present)
+        let bad_nonce_sig = ok_wire.replace("nonce-12345678", "nonce-87654321");
+        let out_tamper = parse_bytes(bad_nonce_sig.as_bytes(), &cfg);
+        assert!(!out_tamper.accepted);
+        assert_eq!(out_tamper.error_code, Some("invalid_oracle_signature"));
+
+        // Short nonce -> invalid_nonce
+        let short_nonce = br#"{"msg_id":"m1","sender":"a","recipient":"b","round_idx":0,"performative":"propose","claim":"ok","answer":1,"confidence":0.5,"provenance":"derived","nonce":"short"}"#;
+        let out_nonce = parse_bytes(short_nonce, &cfg);
+        assert!(!out_nonce.accepted);
+        assert_eq!(out_nonce.error_code, Some("invalid_nonce"));
+
+        // Negative or bool issued_at -> invalid_timestamp
+        let neg_ts = br#"{"msg_id":"m1","sender":"a","recipient":"b","round_idx":0,"performative":"propose","claim":"ok","answer":1,"confidence":0.5,"provenance":"derived","issued_at":-5}"#;
+        assert_eq!(parse_bytes(neg_ts, &cfg).error_code, Some("invalid_timestamp"));
+        let bool_ts = br#"{"msg_id":"m1","sender":"a","recipient":"b","round_idx":0,"performative":"propose","claim":"ok","answer":1,"confidence":0.5,"provenance":"derived","issued_at":true}"#;
+        assert_eq!(parse_bytes(bool_ts, &cfg).error_code, Some("invalid_timestamp"));
+    }
+
+    #[test]
+    fn test_ndjson_line_too_long() {
+        let cfg = GateConfig {
+            framing: FramingMode::Ndjson,
+            max_wire_bytes: 4096,
+            max_ndjson_line_bytes: Some(64),
+            ..Default::default()
+        };
+        let line = br#"{"msg_id":"m1","sender":"a","recipient":"b","round_idx":0,"performative":"propose","claim":"exceeds 64 byte ndjson line cap","answer":1,"confidence":0.5,"provenance":"derived"}
+"#;
+        let out = parse_bytes(line, &cfg);
+        assert!(!out.accepted);
+        assert_eq!(out.error_code, Some("ndjson_line_too_long"));
     }
 }

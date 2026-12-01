@@ -42,8 +42,8 @@ def test_wire_suite_loads_installed_work122_distribution() -> None:
     origin = wire_suite.suite_origin()
     repo_copy = (Path(__file__).resolve().parents[1] / "agent_comm_robustness" / "__init__.py").resolve()
 
-    assert wire_suite.GIT_PIN == "2c2e7a3565d581354ff4da6f019a220ed6967689"
-    assert wire_suite.suite_version() == "0.2.0"
+    assert wire_suite.GIT_PIN == "aca86cb9d2901f6153638504a0c719e54f0583e5"
+    assert wire_suite.suite_version() == "0.3.0"
     for core_export in wire_suite._REQUIRED_EXPORTS:
         assert hasattr(suite, core_export), f"Missing core export: {core_export}"
 
@@ -54,7 +54,11 @@ def test_wire_suite_loads_installed_work122_distribution() -> None:
             "FrameDecoder",
             "ReplayWindow",
             "TcpFrameSession",
+            "TcpWireProxy",
             "ModelEndpointClient",
+            "validate_probe_url",
+            "generate_sarif_report",
+            "generate_junit_xml",
             "load_hmac_key",
             "require_hmac_key",
             "KeyLoadError",
@@ -143,7 +147,7 @@ def test_wire_target_agent_paired_eval_across_all_framings(
     ) as hardened:
         info = hardened.describe_transport()
         assert info["distribution"] == "agent-comm-robustness"
-        assert info["distribution_version"] == "0.2.0"
+        assert info["distribution_version"] == "0.3.0"
         assert info["framing"] == framing_name
         assert key.hex() not in repr(info)
 
@@ -271,3 +275,213 @@ def test_wire_transport_rejects_wrong_key_replay_and_reply_mismatch() -> None:
         assert bad_sender.value.error_code == "reply_sender_mismatch"
     finally:
         peer.close()
+
+
+def test_python_work122_vs_rust_native_v030_parity() -> None:
+    import json
+    import subprocess
+    from backend_server import _find_native_binary
+
+    binary = _find_native_binary()
+    if binary is None:
+        pytest.skip("Compiled native work121 binary not present")
+
+    suite = wire_suite.load_suite()
+    key = os.urandom(32)
+    nonce = secrets.token_hex(16)
+    issued_at = 1_700_000_123
+
+    def _run_rust(
+        raw: bytes,
+        *,
+        framing: str = "raw",
+        oracle_key: bytes = key,
+        max_ndjson_line_bytes: int | None = None,
+    ) -> dict[str, object]:
+        cmd = [
+            str(binary),
+            "wire-check",
+            "--framing",
+            framing,
+            "--oracle-key-hex",
+            oracle_key.hex(),
+            "--stdin",
+            "--json",
+        ]
+        if max_ndjson_line_bytes is not None:
+            cmd.extend(["--max-ndjson-line-bytes", str(max_ndjson_line_bytes)])
+        proc = subprocess.run(cmd, input=raw, capture_output=True, timeout=5.0, check=False)
+        assert proc.stdout, proc.stderr.decode("utf-8", errors="replace")
+        return json.loads(proc.stdout.decode("utf-8"))
+
+    # 1. Valid signed observed frame with work122 nonce + issued_at across all 3 framings
+    for framing_name in ("raw", "length_prefixed", "ndjson"):
+        framing = suite.FramingMode(framing_name)
+        msg = _build_agent_message(
+            suite,
+            msg_id="msg-parity-030",
+            sender="agent_a",
+            recipient="agent_b",
+            round_idx=2,
+            performative=suite.Performative.PROPOSE,
+            claim="Verified observed value 99",
+            answer=99,
+            confidence=1.0,
+            provenance=suite.Provenance.OBSERVED,
+            constraints=["int"],
+            evidence_refs=["ref-030"],
+            nonce=nonce,
+            issued_at=issued_at,
+        )
+        wire = encode_message(sign_message(msg, key), framing)
+        py_res = parse_message(wire, framing=framing, oracle_key=key)
+        rs_res = _run_rust(wire, framing=framing_name)
+        assert py_res.accepted is True
+        assert rs_res["accepted"] is True, f"Rust rejected valid {framing_name} frame: {rs_res}"
+        assert rs_res["runtime"] == "rust-native"
+
+    # 2. Tampered nonce / malformed nonce / negative timestamp / NDJSON line cap parity
+    bad_nonce_raw = json.dumps(
+        {
+            "msg_id": "m-bad-nonce",
+            "sender": "a",
+            "recipient": "b",
+            "round_idx": 0,
+            "performative": "propose",
+            "claim": "bad nonce",
+            "answer": 1,
+            "confidence": 0.5,
+            "provenance": "derived",
+            "nonce": "tiny",
+        }
+    ).encode("utf-8")
+    rs_bn = _run_rust(bad_nonce_raw, framing="raw")
+    assert rs_bn["accepted"] is False and rs_bn["error_code"] == "invalid_nonce"
+
+    bad_ts_raw = json.dumps(
+        {
+            "msg_id": "m-bad-ts",
+            "sender": "a",
+            "recipient": "b",
+            "round_idx": 0,
+            "performative": "propose",
+            "claim": "bad timestamp",
+            "answer": 1,
+            "confidence": 0.5,
+            "provenance": "derived",
+            "issued_at": -42,
+        }
+    ).encode("utf-8")
+    rs_bt = _run_rust(bad_ts_raw, framing="raw")
+    assert rs_bt["accepted"] is False and rs_bt["error_code"] == "invalid_timestamp"
+
+    ndjson_long = (
+        json.dumps(
+            {
+                "msg_id": "m-long-line",
+                "sender": "a",
+                "recipient": "b",
+                "round_idx": 0,
+                "performative": "propose",
+                "claim": "exceeds custom 64 byte ndjson line limit",
+                "answer": 1,
+                "confidence": 0.5,
+                "provenance": "derived",
+            }
+        )
+        + "\n"
+    ).encode("utf-8")
+    rs_long = _run_rust(ndjson_long, framing="ndjson", max_ndjson_line_bytes=64)
+    assert rs_long["accepted"] is False and rs_long["error_code"] == "ndjson_line_too_long"
+
+    if hasattr(suite, "ReplayWindow"):
+        tampered_wire = wire[:-1].replace(nonce.encode("ascii"), secrets.token_hex(16).encode("ascii")) + b"\n"
+        py_tamper = parse_message(tampered_wire, framing=suite.FramingMode.NDJSON, oracle_key=key)
+        rs_tamper = _run_rust(tampered_wire, framing="ndjson")
+        assert py_tamper.accepted is False and rs_tamper["accepted"] is False
+        assert py_tamper.error_code == rs_tamper["error_code"] == "invalid_oracle_signature"
+
+        py_bn = parse_message(bad_nonce_raw, framing=suite.FramingMode.RAW, oracle_key=key)
+        assert py_bn.error_code == rs_bn["error_code"] == "invalid_nonce"
+
+        py_bt = parse_message(bad_ts_raw, framing=suite.FramingMode.RAW, oracle_key=key)
+        assert py_bt.error_code == rs_bt["error_code"] == "invalid_timestamp"
+
+        py_gate = suite.HardenedBoundaryGate(
+            oracle_key=key,
+            framing=suite.FramingMode.NDJSON,
+            max_wire_bytes=4096,
+            max_ndjson_line_bytes=64,
+        )
+        py_long = py_gate.parse_bytes(ndjson_long)
+        assert py_long.accepted is False and py_long.error_code == rs_long["error_code"] == "ndjson_line_too_long"
+
+
+def test_backend_wire_suite_info_and_work122_sign_inspect(tmp_path: Path) -> None:
+    import threading
+    import time
+    import requests
+    import uvicorn
+    from backend_server import create_backend_app
+
+    app = create_backend_app(
+        runs_dir=tmp_path / "runs",
+        corpus_dir=tmp_path / "corpus",
+        db_path=tmp_path / "enterprise.db",
+        live_weather=False,
+        discover_live=False,
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(50):
+            try:
+                if requests.get(f"{base}/health", timeout=0.5).status_code == 200:
+                    break
+            except Exception:
+                time.sleep(0.05)
+
+        info_resp = requests.get(f"{base}/api/wire/suite-info", timeout=5.0)
+        assert info_resp.status_code == 200
+        info = info_resp.json()
+        assert info["distribution"] == "agent-comm-robustness"
+        assert info["version"] == "0.3.0"
+        assert info["git_pin"] == "aca86cb9d2901f6153638504a0c719e54f0583e5"
+        assert "work122_workbench_online" in info
+
+        sign_resp = requests.post(
+            f"{base}/api/wire/sign-observed",
+            json={
+                "framing": "length_prefixed",
+                "msg_id": "msg-unified-030",
+                "claim": "Unified work121 + work122 signed frame",
+                "answer": 42,
+                "include_nonce": True,
+                "include_issued_at": True,
+            },
+            timeout=5.0,
+        )
+        assert sign_resp.status_code == 200
+        signed = sign_resp.json()
+        assert signed["oracle_sig"] and len(signed["oracle_sig"]) == 64
+
+        inspect_resp = requests.post(
+            f"{base}/api/wire/inspect",
+            json={"framing": "length_prefixed", "base64_bytes": signed["raw_b64"]},
+            timeout=5.0,
+        )
+        assert inspect_resp.status_code == 200
+        inspected = inspect_resp.json()
+        assert inspected["hardened_gate"]["accepted"] is True
+        if inspected["native_rust_gate"] is not None:
+            assert inspected["native_rust_gate"]["accepted"] is True
+    finally:
+        server.should_exit = True
+        thread.join(timeout=3.0)

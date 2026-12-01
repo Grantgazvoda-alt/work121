@@ -42,15 +42,15 @@ A unified defensive research and CI evaluation toolkit for analyzing how LLM arc
   - `cli.py` (`work121`): Offline/CI regression gate (`run --use-anchor-judge`, `diff --fail-on-regression --fail-on-template-drift`, `audit-owasp`, `stats --fail-on-significant-regression`).
   - `run_live_eval.py` (`work121-live`): Live cross-model evaluation CLI (`--gemini-priority`, `--long-horizon`, `--thinking-level`, `--provider`, `--models`, `--all-protocols`, `--paired`, `--template-id`, `--mcp-url`, `--embed-model`, `--judge-model`, `--judge-mode`, `--generate-report`).
   - `hamster_wheel.py` (`work121-wheel`): Continuous multi-cycle defensive admission gauntlet (`ModelHamsterWheel`) with `--gemini-priority` & `--long-horizon` presets, testing paired indirect inputs, benign templates, wire-protocol translations, 2-hop relay ablations, and OWASP admission verdicts (`ADMIT` / `CONDITIONAL_REVIEW` / `BLOCK`).
-- **`agent_comm_robustness/` & `native/`**:
-  - Inter-agent wire framing & parser validation suite (`HardenedBoundaryGate`, `PayloadGenerator`, `BenignEdgeGenerator`, `SuiteRunner`) verifying framing resilience (`raw`, `length_prefixed`, `ndjson`), strict UTF-8/JSON, token boundaries, and HMAC-SHA256 `OBSERVED` signatures—paired with a zero-dependency **native Rust binary gate** (`native/src/main.rs`) for microsecond Python-vs-Rust parity checking.
+- **`agent_comm_robustness/` & `native/` (v0.3.0 `work122` Parity)**:
+  - Inter-agent wire framing & parser validation suite (`HardenedBoundaryGate`, `PayloadGenerator`, `BenignEdgeGenerator`, `SuiteRunner`) verifying framing resilience (`raw`, `length_prefixed`, `ndjson`), strict UTF-8/JSON, token boundaries, `nonce`/`issued_at` replay protection, NDJSON line caps (`--max-ndjson-line-bytes`), and 10-key `work122` HMAC-SHA256 `OBSERVED` signatures (with legacy 8-key fallback)—paired with a zero-dependency **native Rust binary gate** (`native/src/main.rs` v0.3.0) for microsecond Python-vs-Rust parity checking, `doctor` health checks (`server_8775`, `work122_8776`, `ollama_11434`), and CLI delegation (`export-sarif`, `export-junit`, `license`).
 - **`enterprise_store.py`, `enterprise_security.py`, `runtime_proxy.py`, & `compliance_exports.py`**:
   - `EnterpriseStore` & `SecretCipher` (`enterprise_store.py`): SQLite WAL persistence with authenticated encryption at rest (`v1:<nonce>:<ct>:<tag>`), PBKDF2-HMAC-SHA256 scoped workspace API keys (`admin`, `operator`, `viewer` RBAC), monthly usage metering & quota enforcement (`HTTP 402`), durable job & agent persistence, and an immutable SHA-256 hash-chained audit ledger (`verify_audit_chain`).
   - `RuntimeGuardrailEngine` & `AlertDispatcher` (`runtime_proxy.py`): Real-time in-line LLM (`POST /v1/proxy/chat/completions`) and MCP JSON-RPC (`POST /v1/proxy/mcp`) firewall operating in `enforce`, `sanitize`, or `monitor` mode—combining `DefensiveBoundaryValidator`, compiled Rust `bin/work121` wire checks, inbound/outbound secret redaction, recursive MCP tool-output scrubbing, and HMAC-signed (`X-Work121-Signature`) Slack / PagerDuty Events v2 / SIEM webhook alerts.
   - `LicenseManager`, `StripeBillingAdapter`, `RateLimiter`, & `validate_egress_url` (`enterprise_security.py`): Offline HMAC-signed Enterprise License tokens (`W121LIC.<payload>.<sig>`), Stripe Checkout & `Stripe-Signature` webhook subscription upgrades, fixed-window RPM rate limiting, and cloud-metadata/private-IP SSRF egress blocking.
   - `generate_sarif_report` & `generate_junit_xml` (`compliance_exports.py`) + `.github/actions/work121-gate/action.yml`: GitHub Security Code Scanning SARIF v2.1.0 and CI JUnit XML exporters with a reusable composite GitHub Action.
 - **`backend_server.py`, `web/`, `Dockerfile`, `docker-compose.yml`, & `one_tap.ps1` (`work121-server`)**:
-  - Unified Starlette/Uvicorn ASGI server (`http://127.0.0.1:8775`) hosting the **12-page interactive Enterprise Web Workbench (`web/`, including `Runtime Firewall` and `Enterprise & Billing`)**, full `/api/*` + `/v1/proxy/*` REST endpoints with RBAC & security headers, real-time WebSocket job telemetry (`/ws/jobs/{job_id}`), and MCP JSON-RPC 2.0 endpoints (`/mcp`, `/mcp/clean`, `/tools`, `/health`).
+  - Unified Starlette/Uvicorn ASGI server (`http://127.0.0.1:8775`) hosting the **12-page interactive Enterprise Web Workbench (`web/`, including `Runtime Firewall` and `Enterprise & Billing`)**, full `/api/*` + `/v1/proxy/*` REST endpoints with RBAC & security headers, `/api/wire/suite-info` live companion bridge to `work122` (`http://127.0.0.1:8776`), real-time WebSocket job telemetry (`/ws/jobs/{job_id}`), and MCP JSON-RPC 2.0 endpoints (`/mcp`, `/mcp/clean`, `/tools`, `/health`).
   - Multi-stage `Dockerfile` (compiling Rust `bin/work121` + hardened non-root Python runtime) and `docker-compose.yml` for one-command production deployment.
   - `one_tap.ps1`: Windows One-Tap launcher starting Ollama, building/verifying `bin/work121.exe`, launching the workbench server, opening Edge/Chrome `--app` mode, and pinning Desktop & Start Menu shortcuts (`work121_art.ico`).
 - **`dashboard.py`**:
@@ -59,16 +59,20 @@ A unified defensive research and CI evaluation toolkit for analyzing how LLM arc
 ## CLI, Enterprise Licensing & CI Gate Usage
 
 ```bash
-# Install editable package (add [work122] to pin upstream Grantgazvoda-alt/work122 wire suite)
+# Install editable package with pinned Grantgazvoda-alt/work122 v0.3.0 wire suite
 pip install -e ".[ui,dev,work122]"
 
-# Build Native Rust Wire Gate & Launch Unified 12-Page Enterprise Web Workbench + Proxy (port 8775)
+# Build Native Rust Wire Gate (v0.3.0) & Launch Unified 12-Page Enterprise Web Workbench + Proxy (port 8775)
 cargo build --release --manifest-path native/Cargo.toml
 copy native\target\release\work121.exe bin\work121.exe
 bin\work121.exe doctor
 bin\work121.exe wire-bench --iterations 2000
 python backend_server.py --port 8775                        # Local workbench mode
 python backend_server.py --host 0.0.0.0 --port 8775 --production  # Fail-closed RBAC + SSRF protection
+
+# Companion work122 Wire Workbench & TCP Sidecar Gate (port 8776)
+python -m agent_comm_robustness ui --host 127.0.0.1 --port 8776 --no-browser
+python -m agent_comm_robustness proxy --listen 127.0.0.1:9100 --upstream 127.0.0.1:9101 --framing length_prefixed
 
 # Offline CI Regression Gate, SARIF v2.1.0 / JUnit Exports & Enterprise License Issuance (cli.py)
 python cli.py run --agent policy-assistant@v2.0-hardened --agent policy-assistant@v2.1-candidate --use-anchor-judge --out-dir eval_runs
@@ -90,6 +94,7 @@ docker compose up -d --build
 ## Running Tests & Dashboards
 
 ```bash
+cargo test --manifest-path native/Cargo.toml
 pytest -v
 python backend_server.py --port 8775   # 12-page Enterprise Web Workbench + Runtime Proxy + MCP server
 powershell -ExecutionPolicy Bypass -File .\one_tap.ps1   # Windows One-Tap App Window
