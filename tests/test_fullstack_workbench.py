@@ -439,11 +439,12 @@ def test_compiled_rust_native_binary_parity_and_tools() -> None:
     ver_p = subprocess.run([str(bin_path), "version"], capture_output=True, text=True, check=True)
     ver_json = json.loads(ver_p.stdout)
     assert ver_json["name"] == "work121-native"
-    assert ver_json["version"] == "0.2.0"
+    assert ver_json["version"] == "0.3.0"
 
     doc_p = subprocess.run([str(bin_path), "doctor"], capture_output=True, text=True, check=True)
-    assert "work121 native binary v0.2.0" in doc_p.stdout
+    assert "work121 native binary v0.3.0" in doc_p.stdout
     assert "web_ui_ready:   true" in doc_p.stdout
+    assert "work122_8776:" in doc_p.stdout
 
     hex_p = subprocess.run(
         [str(bin_path), "wire-hex", "--framing", "length_prefixed", "--hex", "000000047b7d"],

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "work121"
-version = "0.2.0"
-description = "Defensive LLM interoperability, indirect-input protocol analysis, live MCP tool-calling, OWASP auditing, and cross-version safety regression tracking."
+version = "0.3.0"
+description = "Enterprise AI Security Platform, live LLM/MCP runtime guardrail proxy, OWASP auditing, and work122 wire-protocol verification."
 requires-python = ">=3.10"
 dependencies = [
     "requests>=2.31.0",
@@ -18,7 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 work122 = [
-    "agent-comm-robustness @ git+https://github.com/Grantgazvoda-alt/work122.git@2c2e7a3565d581354ff4da6f019a220ed6967689",
+    "agent-comm-robustness @ git+https://github.com/Grantgazvoda-alt/work122.git@aca86cb9d2901f6153638504a0c719e54f0583e5",
 ]
 ui = [
     "streamlit>=1.38.0",
